@@ -2574,9 +2574,67 @@ input:focus-visible,
   margin-bottom: 2px;
 }
 .ai-msg-body {
-  white-space: pre-wrap;
   word-break: break-word;
   color: var(--ink);
+}
+
+/* AI 回答按 Markdown 渲染：块级元素之间的间距要小，不然抽屉里翻起来太长 */
+.ai-msg-body .md-body > div + div {
+  margin-top: 6px;
+}
+.ai-msg-body .md-p {
+  margin: 0;
+}
+.ai-msg-body .md-h {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 800;
+  color: var(--ink);
+}
+.ai-msg-body .md-list {
+  margin: 0;
+  padding-left: 18px;
+}
+.ai-msg-body .md-list li + li {
+  margin-top: 2px;
+}
+.ai-msg-body .md-quote {
+  margin: 0;
+  padding-left: 8px;
+  border-left: 2px solid var(--line);
+  color: var(--ink-soft);
+}
+.ai-msg-body .md-hr {
+  margin: 6px 0;
+  border: 0;
+  border-top: 1px dashed var(--line);
+}
+.ai-msg-body .md-code {
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--paper-2);
+  border: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+  white-space: pre;
+}
+.ai-msg-body code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--paper-2);
+  font-size: 11.5px;
+}
+.ai-msg-body .md-code code {
+  padding: 0;
+  background: none;
+  font-size: inherit;
+}
+.ai-msg-body a {
+  color: var(--brand);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 .ai-msg-actions {
   display: flex;

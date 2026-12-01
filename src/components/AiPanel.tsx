@@ -10,6 +10,7 @@ import type { ContextSource } from '../types'
 import { AiActions } from './AiActions'
 import { AI_ACTION_COUNT, type AiAction } from '../lib/aiActions'
 import { loadMemories } from '../lib/memories'
+import { MarkdownText } from './ui/MarkdownText'
 
 interface Msg {
   id: string
@@ -18,6 +19,20 @@ interface Msg {
   streaming?: boolean
   error?: string
   sources?: ContextSource[]
+}
+
+/**
+ * 插入前收拾一下模型的回答：去掉和文档标题重复的一级标题（否则插进正文会多一层 H1），
+ * 去掉结尾多余空行。首尾空行由 insertText 的 block 模式负责。
+ */
+function cleanAnswer(text: string, docTitle?: string): string {
+  let out = text.replace(/\r\n/g, '\n').trim()
+  const m = out.match(/^#\s+(.+)\n+/)
+  if (m && docTitle) {
+    const norm = (s: string) => s.replace(/[\s《》「」【】]/g, '').toLowerCase()
+    if (norm(m[1]) === norm(docTitle)) out = out.slice(m[0].length).trimStart()
+  }
+  return out
 }
 
 const QUICK = ['总结这篇文档', '找出文中的矛盾或缺口', '这篇和库里哪些笔记有关？', '生成 3 个小节标题']
@@ -371,7 +386,7 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
           <div key={m.id} className={`ai-msg ${m.role}`}>
             <div className="ai-msg-role">{m.role === 'user' ? '你' : '墨墨'}</div>
             <div className="ai-msg-body">
-              {m.content || (m.streaming ? '…' : '')}
+              {m.content ? <MarkdownText text={m.content} /> : m.streaming ? '…' : ''}
               {m.error && <div style={{ color: 'var(--coral-strong)' }}>{m.error}</div>}
             </div>
             {m.role === 'assistant' && !m.streaming && m.sources && m.sources.length > 0 && (
@@ -391,7 +406,7 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
             )}
             {m.role === 'assistant' && !m.streaming && m.content && (
               <div className="ai-msg-actions">
-                <button onClick={() => onInsert(`\n\n${m.content}\n`)}>插入到光标</button>
+                <button onClick={() => onInsert(cleanAnswer(m.content, doc?.title))}>插入到光标</button>
                 <button onClick={() => void navigator.clipboard?.writeText(m.content)}>复制</button>
               </div>
             )}
