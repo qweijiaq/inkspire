@@ -28,7 +28,8 @@
   --pink: #ff8fb4;
   --pink-soft: #ffe6ef;
   --line: #2e2a3e;
-  --line-soft: #e7dfce;
+  /* 控件描边与分隔线：对 --paper / --paper-2 都 ≥3:1（WCAG 非文本对比度） */
+  --line-soft: #94886f;
   --mm-body: #4e4796;
   --mm-body-2: #6b63c4;
   --mm-belly: #8b83d6;
@@ -43,6 +44,8 @@
   --mono: 'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace;
   --r: 16px;
   --editor-width: 760px;
+  /* 大纲栏宽度：桌宠定位与网格共用，避免各写魔法数 */
+  --outline-w: 260px;
   --editor-size: 16px;
   --code-bg: #f7f2e6;
   /* 代码块语法色（亮色）；夜间在下方整套替换，避免固定色在深底上发灰 */
@@ -84,7 +87,8 @@
   --pink: #ffa6c4;
   --pink-soft: #4a2c40;
   --line: #0f0d1e;
-  --line-soft: #38325c;
+  /* 夜间同样保持 ≥3:1（对 --card #272349 为 3.22:1） */
+  --line-soft: #76709e;
   --code-bg: #211d3e;
   --code-keyword: #c4b5fd;
   --code-string: #6ee7b7;

@@ -8,26 +8,88 @@ mod vault;
 use serde_json::json;
 use tauri::{Emitter, LogicalPosition, Manager, WebviewWindow};
 
+/// 桌宠位置存在配置目录的 pet.json：逻辑坐标，相对桌面左上角。
+fn pet_pos_file(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app
+        .path()
+        .app_config_dir()
+        .map_err(|e| format!("无法定位配置目录: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("无法创建配置目录: {e}"))?;
+    Ok(dir.join("pet.json"))
+}
+
+fn read_pet_pos(app: &tauri::AppHandle) -> Option<(f64, f64)> {
+    let file = pet_pos_file(app).ok()?;
+    let txt = std::fs::read_to_string(file).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&txt).ok()?;
+    let x = v.get("x")?.as_f64()?;
+    let y = v.get("y")?.as_f64()?;
+    if x.is_finite() && y.is_finite() {
+        Some((x, y))
+    } else {
+        None
+    }
+}
+
+/// 保存的位置是否仍落在任一已连接显示器的范围内（拔掉外接屏后不能把人扔到屏幕外）。
+fn pet_pos_visible(app: &tauri::AppHandle, x: f64, y: f64) -> bool {
+    let monitors = match app.available_monitors() {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    monitors.iter().any(|monitor| {
+        // monitor 的 position/size 是物理像素，换成逻辑坐标再比较
+        let scale = monitor.scale_factor();
+        let pos = monitor.position();
+        let size = monitor.size();
+        let left = pos.x as f64 / scale;
+        let top = pos.y as f64 / scale;
+        let right = left + size.width as f64 / scale;
+        let bottom = top + size.height as f64 / scale;
+        x >= left && x < right && y >= top && y < bottom
+    })
+}
+
 #[tauri::command]
 fn pet_open(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("pet") {
-        // 跟随主窗口所在显示器，而不是系统主屏（多显示器时不会跑到别的屏中间）
-        let monitor = app
-            .get_webview_window("main")
-            .and_then(|m| m.current_monitor().ok().flatten())
-            .or_else(|| win.current_monitor().ok().flatten())
-            .or_else(|| win.primary_monitor().ok().flatten());
-        if let Some(monitor) = monitor {
-            let scale = monitor.scale_factor();
-            let size = monitor.size();
-            let pos = monitor.position();
-            let x = pos.x as f64 / scale + size.width as f64 / scale - 240.0 - 18.0;
-            let y = pos.y as f64 / scale + size.height as f64 / scale - 300.0 - 48.0;
+        // 优先回到上次拖动的位置；那个点已经不在任何屏幕上时再回退
+        let saved = read_pet_pos(&app).filter(|(x, y)| pet_pos_visible(&app, *x, *y));
+        if let Some((x, y)) = saved {
             let _ = win.set_position(LogicalPosition::new(x, y));
+        } else {
+            // 跟随主窗口所在显示器，而不是系统主屏（多显示器时不会跑到别的屏中间）
+            let monitor = app
+                .get_webview_window("main")
+                .and_then(|m| m.current_monitor().ok().flatten())
+                .or_else(|| win.current_monitor().ok().flatten())
+                .or_else(|| win.primary_monitor().ok().flatten());
+            if let Some(monitor) = monitor {
+                let scale = monitor.scale_factor();
+                let size = monitor.size();
+                let pos = monitor.position();
+                let x = pos.x as f64 / scale + size.width as f64 / scale - 240.0 - 18.0;
+                let y = pos.y as f64 / scale + size.height as f64 / scale - 300.0 - 48.0;
+                let _ = win.set_position(LogicalPosition::new(x, y));
+            }
         }
         win.show().map_err(|e| e.to_string())?;
         let _ = win.set_always_on_top(false);
     }
+    Ok(())
+}
+
+/// 记住桌宠位置：先写临时文件再 rename，避免半截 JSON 让下次打不开。
+#[tauri::command]
+fn pet_save_pos(app: tauri::AppHandle, x: f64, y: f64) -> Result<(), String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("桌宠位置不是有效数字".into());
+    }
+    let path = pet_pos_file(&app)?;
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::json!({ "x": x, "y": y });
+    std::fs::write(&tmp, body.to_string()).map_err(|e| format!("写入桌宠位置失败：{e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("保存桌宠位置失败：{e}"))?;
     Ok(())
 }
 
@@ -209,6 +271,7 @@ pub fn run() {
             pet_open,
             pet_close,
             pet_mood,
+            pet_save_pos,
             save_export,
             open_path,
             open_external,

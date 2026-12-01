@@ -41,6 +41,8 @@ struct DocState {
     rope: Rope,
     revision: u64,
     blocks: Vec<BlockView>,
+    /// doc_apply 只改 rope 和 revision，块解析推迟到 doc_blocks（打字热路径不解析）。
+    blocks_dirty: bool,
 }
 
 fn store() -> &'static Mutex<HashMap<String, DocState>> {
@@ -197,6 +199,7 @@ pub async fn doc_open(app: AppHandle, path: String) -> Result<DocSnapshot, Strin
         rope,
         revision: 1,
         blocks,
+        blocks_dirty: false,
     };
     let snap = snapshot(&state, true);
     map.insert(path, state);
@@ -219,11 +222,14 @@ pub async fn doc_apply(
     }
     apply_changes(&mut state.rope, &changes)?;
     state.revision += 1;
-    let text = state.rope.to_string();
-    state.blocks = parse_blocks(&text);
+    // 这里历史上每次都全量重新解析块索引，是输入卡顿的主因；改成惰性，
+    // 大纲/块导航真正需要时再解析（doc_blocks）。
+    state.blocks_dirty = true;
     Ok(DocPatch {
         revision: state.revision,
-        blocks: state.blocks.clone(),
+        // 这里不能把旧 blocks 当新的发出去：前端拿到非空 blocks 就不再自己解析标题，
+        // 大纲会停在编辑前的状态。返回空数组，前端退回到按正文实时解析。
+        blocks: Vec::new(),
     })
 }
 
@@ -235,10 +241,13 @@ pub async fn doc_reset(app: AppHandle, path: String, text: String) -> Result<Doc
         rope: Rope::new(),
         revision: 1,
         blocks: Vec::new(),
+        blocks_dirty: false,
     });
     state.rope = Rope::from_str(&text);
     state.revision += 1;
+    // reset 是低频路径（外部改动/切文件），保持"返回时 blocks 就是最新的"语义。
     state.blocks = parse_blocks(&text);
+    state.blocks_dirty = false;
     Ok(DocPatch {
         revision: state.revision,
         blocks: state.blocks.clone(),
@@ -247,8 +256,17 @@ pub async fn doc_reset(app: AppHandle, path: String, text: String) -> Result<Doc
 
 #[tauri::command]
 pub async fn doc_blocks(path: String) -> Result<Vec<BlockView>, String> {
-    let map = store().lock().map_err(|e| e.to_string())?;
-    Ok(map.get(&path).map(|s| s.blocks.clone()).unwrap_or_default())
+    let mut map = store().lock().map_err(|e| e.to_string())?;
+    let state = match map.get_mut(&path) {
+        Some(s) => s,
+        None => return Ok(Vec::new()),
+    };
+    if state.blocks_dirty {
+        let text = state.rope.to_string();
+        state.blocks = parse_blocks(&text);
+        state.blocks_dirty = false;
+    }
+    Ok(state.blocks.clone())
 }
 
 pub fn forget(path: &str) {

@@ -1,7 +1,7 @@
 import { syntaxTree } from '@codemirror/language'
 import katex from 'katex'
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view'
-import { StateField, type EditorState, type Range } from '@codemirror/state'
+import { StateField, type EditorState, type Range, type Transaction } from '@codemirror/state'
 import { FIGURE_LABEL, parseFigureBlock, renderFigureSvg } from '../lib/figures'
 import { assetUrl } from '../lib/assets'
 
@@ -51,8 +51,40 @@ export function livePreview(opts: Options = {}) {
   return [plugin, tableField(opts.onEditTable, opts.onEditMermaid, opts.onTocJump)]
 }
 
-/** H2 编号只随文档内容变化重算；仅移动光标时复用上一次的扫描结果 */
-const h2Cache = new WeakMap<object, { numbers: Map<number, number>; scanned: number }>()
+/** H2 编号只取决于"文档开头到可见行"的文本：用这段前缀做 key，避免拿整篇 doc 当 key 把内存撑大 */
+const H2_CACHE_LIMIT = 32
+/** 前缀超过 64KB 就不再缓存，否则每次重扫都要复制一大段文本 */
+const H2_CACHE_MAX_KEY = 64 * 1024
+const h2Cache = new Map<string, Map<number, number>>()
+
+/** 取到 lineNumber 为止的 ## 编号；命中缓存时刷新最近使用顺序（LRU） */
+function h2NumbersUpTo(doc: EditorState['doc'], lineNumber: number): Map<number, number> {
+  const limit = Math.min(Math.max(1, lineNumber), doc.lines)
+  const endPos = doc.line(limit).to
+  const key = endPos > H2_CACHE_MAX_KEY ? '' : doc.sliceString(0, endPos)
+  if (key) {
+    const hit = h2Cache.get(key)
+    if (hit) {
+      // 重新插入一次，Map 的迭代顺序就变成最近使用顺序
+      h2Cache.delete(key)
+      h2Cache.set(key, hit)
+      return hit
+    }
+  }
+  const numbers = new Map<number, number>()
+  for (let n = 1; n <= limit; n++) {
+    if (/^##\s+/.test(doc.line(n).text)) numbers.set(n, numbers.size + 1)
+  }
+  if (key) {
+    h2Cache.set(key, numbers)
+    while (h2Cache.size > H2_CACHE_LIMIT) {
+      const oldest = h2Cache.keys().next().value
+      if (oldest === undefined) break
+      h2Cache.delete(oldest)
+    }
+  }
+  return numbers
+}
 
 function build(view: EditorView, opts: Options): DecorationSet {
   const decos: Deco[] = []
@@ -63,17 +95,7 @@ function build(view: EditorView, opts: Options): DecorationSet {
     ...view.visibleRanges.map((range) => doc.lineAt(Math.min(range.to, doc.length)).number),
     1,
   )
-  const cacheKey = doc as unknown as object
-  let cache = h2Cache.get(cacheKey)
-  if (!cache) {
-    cache = { numbers: new Map(), scanned: 0 }
-    h2Cache.set(cacheKey, cache)
-  }
-  while (cache.scanned < maxVisibleLine) {
-    cache.scanned += 1
-    if (/^##\s+/.test(doc.line(cache.scanned).text)) cache.numbers.set(cache.scanned, cache.numbers.size + 1)
-  }
-  const h2Numbers = cache.numbers
+  const h2Numbers = h2NumbersUpTo(doc, maxVisibleLine)
 
   const activeLines = new Set<number>()
   for (const r of state.selection.ranges) {
@@ -512,56 +534,133 @@ function decorateLine(
   }
 }
 
+export interface DocHeading {
+  level: number
+  text: string
+  line: number
+}
 
-function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMermaid?: (payload: MermaidEditPayload) => void, onTocJump?: (line: number) => void) {
-  const build = (state: EditorState): DecorationSet => {
-    const decos: Range<Decoration>[] = []
-    let n = 1
+/** 按 doc 对象缓存：同一份文档多个 [TOC] / 滚动高亮复用同一次扫描 */
+const docHeadingsCache = new WeakMap<object, DocHeading[]>()
+
+/** 标题扫描结果：line 为 1-based 行号，[TOC] 与滚动大纲共用同一套数据 */
+export function scanDocHeadings(doc: EditorState['doc']): DocHeading[] {
+  const key = doc as unknown as object
+  const cached = docHeadingsCache.get(key)
+  if (cached) return cached
+  const out: DocHeading[] = []
+  let start = 1
+  // 跳过 Front Matter，里面的 # 注释不是标题
+  if (doc.line(1).text.trim() === '---') {
+    const limit = Math.min(doc.lines, 80)
+    for (let i = 2; i <= limit; i++) {
+      if (doc.line(i).text.trim() === '---') {
+        start = i + 1
+        break
+      }
+    }
+  }
+  let fence: string | null = null
+  for (let n = start; n <= doc.lines; n++) {
+    const text = doc.line(n).text
+    if (fence) {
+      if (text.trim().startsWith(fence)) fence = null
+      continue
+    }
+    const open = text.match(/^\s*(`{3,}|~{3,})/)
+    if (open) {
+      fence = open[1]
+      continue
+    }
+    const h = text.match(/^(#{1,6})\s+(.+?)\s*#*\s*$/)
+    if (h) out.push({ level: h[1].length, text: h[2].replace(/\s*\{#[^}]+\}\s*$/, ''), line: n })
+  }
+  docHeadingsCache.set(key, out)
+  return out
+}
+
+interface BlockEntry {
+  from: number
+  to: number
+  /** 块级装饰；纯代码围栏不产生装饰，只作为增量重建的安全边界 */
+  deco: Decoration | null
+}
+
+interface BlockState {
+  entries: BlockEntry[]
+  decos: DecorationSet
+}
+
+/** 单次改动超过这些量级就不再算窗口，直接全量扫 */
+const FULL_SCAN_LINES = 400
+const FULL_SCAN_CHARS = 8000
+
+function blockStateOf(entries: BlockEntry[]): BlockState {
+  const ranges = entries.filter((entry) => entry.deco).map((entry) => entry.deco!.range(entry.from, entry.to))
+  return { entries, decos: Decoration.set(ranges, true) }
+}
+
+function tableField(
+  onEditTable?: (payload: TableEditPayload) => void,
+  onEditMermaid?: (payload: MermaidEditPayload) => void,
+  onTocJump?: (line: number) => void,
+) {
+  /** 一次 build 内标题只扫一遍，多个 [TOC] 复用 */
+  interface ScanCtx {
+    headings?: DocHeading[]
+  }
+
+  /**
+   * 只扫以 [startLine, endLine] 内的行开头的块；块体允许越过 endLine，保证整块一起重建。
+   * 增量重建时窗口起点由旧块边界切开、落在顶层位置，所以不必从第 1 行扫起也能得到
+   * 和全量扫描一致的结构。Front Matter 只在从第 1 行开始时判断。
+   */
+  const scanRange = (state: EditorState, startLine: number, endLine: number, ctx: ScanCtx): BlockEntry[] => {
+    const doc = state.doc
+    const entries: BlockEntry[] = []
+    const limit = Math.min(Math.max(1, endLine), doc.lines)
+    let n = Math.max(1, startLine)
+    let plainFence: string | null = null
+    let fenceStart = 0
     // Front Matter 的块级收起必须放在 StateField（ViewPlugin 不允许 block decoration）。
-    let fmEnd = 0
-    if (state.doc.line(1).text.trim() === '---') {
-      const limit = Math.min(state.doc.lines, 80)
-      for (let i = 2; i <= limit; i++) {
-        if (state.doc.line(i).text.trim() === '---') {
-          fmEnd = i
+    if (n === 1 && doc.line(1).text.trim() === '---') {
+      const limitFm = Math.min(doc.lines, 80)
+      for (let i = 2; i <= limitFm; i++) {
+        if (doc.line(i).text.trim() === '---') {
+          entries.push({ from: doc.line(1).from, to: doc.line(i).to, deco: Decoration.replace({ block: true, widget: new FrontMatterWidget() }) })
+          n = i + 1
           break
         }
       }
     }
-    if (fmEnd > 0) {
-      decos.push(
-        Decoration.replace({
-          block: true,
-          widget: new FrontMatterWidget(),
-        }).range(state.doc.line(1).from, state.doc.line(fmEnd).to),
-      )
-      n = fmEnd + 1
-    }
     let mermaidSeq = 0
-    let plainFence: string | null = null
-    while (n <= state.doc.lines) {
-      const line = state.doc.line(n)
+    while (n <= limit) {
+      const line = doc.line(n)
       if (plainFence) {
-        if (line.text.trim().startsWith(plainFence)) plainFence = null
+        if (line.text.trim().startsWith(plainFence)) {
+          entries.push({ from: doc.line(fenceStart).from, to: line.to, deco: null })
+          plainFence = null
+        }
         n++
         continue
       }
-      const anyFence = line.text.match(/^\s*(```|~~~)(.*)$/)
+      const anyFence = line.text.match(/^\s*(`{3}|~~~)(.*)$/)
       if (anyFence && !/^\s*(mermaid|figure)\s*$/i.test(anyFence[2])) {
         plainFence = anyFence[1]
+        fenceStart = n
         n++
         continue
       }
-      const figureFence = line.text.match(/^\s*(```|~~~)\s*figure\s*$/i)
+      const figureFence = line.text.match(/^\s*(`{3}|~~~)\s*figure\s*$/i)
       if (figureFence) {
         const mark = figureFence[1]
         const code: string[] = []
         let last = line
         let k = n + 1
         let found = false
-        while (k <= state.doc.lines) {
-          const cur = state.doc.line(k)
-          if (new RegExp(`^\\s*${mark}`).test(cur.text)) {
+        while (k <= doc.lines) {
+          const cur = doc.line(k)
+          if (new RegExp('^\\s*' + mark).test(cur.text)) {
             last = cur
             found = true
             break
@@ -571,26 +670,25 @@ function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMer
           k++
         }
         if (found && last.number > n) {
-          decos.push(
-            Decoration.replace({
-              block: true,
-              widget: new FigureWidget(code.join('\n')),
-            }).range(line.from, last.to),
-          )
+          entries.push({
+            from: line.from,
+            to: last.to,
+            deco: Decoration.replace({ block: true, widget: new FigureWidget(code.join('\n')) }),
+          })
           n = last.number + 1
           continue
         }
       }
-      const fence = line.text.match(/^\s*(```|~~~)\s*mermaid\s*$/i)
+      const fence = line.text.match(/^\s*(`{3}|~~~)\s*mermaid\s*$/i)
       if (fence) {
         const mark = fence[1]
         const code: string[] = []
         let last = line
         let k = n + 1
         let found = false
-        while (k <= state.doc.lines) {
-          const cur = state.doc.line(k)
-          if (new RegExp(`^\\s*${mark}`).test(cur.text)) {
+        while (k <= doc.lines) {
+          const cur = doc.line(k)
+          if (new RegExp('^\\s*' + mark).test(cur.text)) {
             last = cur
             found = true
             break
@@ -600,19 +698,21 @@ function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMer
           k++
         }
         if (found && last.number > n) {
-          decos.push(
-            Decoration.replace({
+          entries.push({
+            from: line.from,
+            to: last.to,
+            deco: Decoration.replace({
               block: true,
-              widget: new MermaidWidget(code.join('\n'), line.from, last.to, `mmd-${mermaidSeq++}`, onEditMermaid),
-            }).range(line.from, last.to),
-          )
+              widget: new MermaidWidget(code.join('\n'), line.from, last.to, 'mmd-' + mermaidSeq++, onEditMermaid),
+            }),
+          })
           n = last.number + 1
           continue
         }
       }
       const oneLineMath = line.text.match(/^\s*\$\$(.+?)\$\$\s*$/)
       if (oneLineMath) {
-        decos.push(Decoration.replace({ block: true, widget: new BlockMathWidget(oneLineMath[1]) }).range(line.from, line.to))
+        entries.push({ from: line.from, to: line.to, deco: Decoration.replace({ block: true, widget: new BlockMathWidget(oneLineMath[1]) }) })
         n++
         continue
       }
@@ -620,8 +720,8 @@ function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMer
         const body: string[] = []
         let last = line
         let k = n + 1
-        while (k <= state.doc.lines) {
-          const cur = state.doc.line(k)
+        while (k <= doc.lines) {
+          const cur = doc.line(k)
           if (cur.text.trim() === '$$') {
             last = cur
             break
@@ -631,27 +731,15 @@ function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMer
           k++
         }
         if (last.number > n && last.text.trim() === '$$') {
-          decos.push(Decoration.replace({ block: true, widget: new BlockMathWidget(body.join('\n')) }).range(line.from, last.to))
+          entries.push({ from: line.from, to: last.to, deco: Decoration.replace({ block: true, widget: new BlockMathWidget(body.join('\n')) }) })
           n = last.number + 1
           continue
         }
       }
       if (line.text.trim() === '[TOC]') {
-        const headings: { level: number; text: string; line: number }[] = []
-        let inFence = false
-        for (let i = 1; i <= state.doc.lines; i++) {
-          const t = state.doc.line(i).text
-          if (/^\s*(```|~~~)/.test(t)) {
-            inFence = !inFence
-            continue
-          }
-          if (inFence) continue
-          const h = t.match(/^(#{1,6})\s+(.+)$/)
-          if (h) headings.push({ level: h[1].length, text: h[2].replace(/\s*\{#[^}]+\}\s*$/, ''), line: i })
-        }
-        decos.push(
-          Decoration.replace({ block: true, widget: new TocWidget(headings, onTocJump) }).range(line.from, line.to),
-        )
+        // 标题索引整次 build 只算一次，多个 [TOC] 共用；标题变了由 rebuild 回退全量重建
+        const headings = ctx.headings ?? (ctx.headings = scanDocHeadings(doc))
+        entries.push({ from: line.from, to: line.to, deco: Decoration.replace({ block: true, widget: new TocWidget(headings, onTocJump) }) })
         n++
         continue
       }
@@ -659,7 +747,7 @@ function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMer
         n++
         continue
       }
-      const next = n < state.doc.lines ? state.doc.line(n + 1) : null
+      const next = n < doc.lines ? doc.line(n + 1) : null
       if (!next || !/^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(next.text) || !next.text.includes('-')) {
         n++
         continue
@@ -668,8 +756,8 @@ function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMer
       let aligns: string[] = []
       let last = next
       let k = n + 1
-      while (k <= state.doc.lines) {
-        const cur = state.doc.line(k)
+      while (k <= doc.lines) {
+        const cur = doc.line(k)
         if (!/^\s*\|.*\|\s*$/.test(cur.text)) break
         if (k === n + 1) {
           aligns = splitRow(cur.text).map((c) => (c.startsWith(':') && c.endsWith(':') ? 'center' : c.endsWith(':') ? 'right' : c.startsWith(':') ? 'left' : ''))
@@ -680,21 +768,99 @@ function tableField(onEditTable?: (payload: TableEditPayload) => void, onEditMer
         k++
       }
       if (rows.length) {
-        decos.push(
-          Decoration.replace({
-            block: true,
-            widget: new TableWidget(rows, aligns, line.from, last.to, onEditTable),
-          }).range(line.from, last.to),
-        )
+        entries.push({
+          from: line.from,
+          to: last.to,
+          deco: Decoration.replace({ block: true, widget: new TableWidget(rows, aligns, line.from, last.to, onEditTable) }),
+        })
       }
       n = k
     }
-    return Decoration.set(decos, true)
+    // 围栏到文末都没闭合：记成一直延伸到末尾的块，后续增量窗口不要落进里面
+    if (plainFence) entries.push({ from: doc.line(fenceStart).from, to: doc.line(doc.lines).to, deco: null })
+    return entries
   }
-  return StateField.define<DecorationSet>({
-    create: (state) => build(state),
-    update: (deco, tr) => (tr.docChanged ? build(tr.state) : deco),
-    provide: (f) => EditorView.decorations.from(f),
+
+  const buildFull = (state: EditorState): BlockState => blockStateOf(scanRange(state, 1, state.doc.lines, {}))
+
+  /**
+   * 改动行里出现 ATX 标题标记或围栏标记，说明标题集合可能变了：
+   * [TOC] 依赖全文标题，这时必须回退全量重建，宁可多扫一次也不能让目录过期。
+   */
+  const touchesHeading = (doc: EditorState['doc'], from: number, to: number) => {
+    const clamp = (pos: number) => Math.max(0, Math.min(pos, doc.length))
+    const first = doc.lineAt(clamp(from)).number
+    const last = doc.lineAt(clamp(to)).number
+    for (let n = first; n <= last; n++) {
+      const text = doc.line(n).text
+      if (/^ {0,3}#{1,6}\s/.test(text) || /^\s*(`{3,}|~{3,})/.test(text)) return true
+    }
+    return false
+  }
+
+  const rebuild = (value: BlockState, tr: Transaction): BlockState => {
+    const doc = tr.state.doc
+    let fromB = -1
+    let toB = -1
+    let headingChanged = false
+    tr.changes.iterChangedRanges((fromA, toA, nextFrom, nextTo) => {
+      if (fromB < 0) {
+        fromB = nextFrom
+        toB = nextTo
+      } else {
+        fromB = Math.min(fromB, nextFrom)
+        toB = Math.max(toB, nextTo)
+      }
+      if (!headingChanged) {
+        headingChanged = touchesHeading(tr.startState.doc, fromA, toA) || touchesHeading(tr.state.doc, nextFrom, nextTo)
+      }
+    })
+    if (fromB < 0) return value
+    if (headingChanged) return buildFull(tr.state)
+    const changeFrom = Math.min(fromB, doc.length)
+    const changeTo = Math.min(Math.max(toB, changeFrom), doc.length)
+    // 大段粘贴 / 整篇替换：窗口没有意义，全量更稳
+    if (changeTo - changeFrom > FULL_SCAN_CHARS) return buildFull(tr.state)
+    const startLine = doc.lineAt(changeFrom).number
+    const endLine = doc.lineAt(changeTo).number
+    if (endLine - startLine > FULL_SCAN_LINES) return buildFull(tr.state)
+    // 旧块整体映射到新坐标；与改动相交的块重新扫描，不相交的原样保留
+    const mapped: BlockEntry[] = value.entries.map((entry) => ({
+      from: tr.changes.mapPos(entry.from, -1),
+      to: tr.changes.mapPos(entry.to, 1),
+      deco: entry.deco,
+    }))
+    let winFrom = doc.line(startLine).from
+    let winTo = doc.line(endLine).to
+    let grew = true
+    while (grew) {
+      grew = false
+      for (const entry of mapped) {
+        if (entry.from > winTo || entry.to < winFrom) continue
+        // 块级替换装饰必须整块重建，否则跨窗口的围栏 / 表格会被切断
+        if (entry.from < winFrom) {
+          winFrom = entry.from
+          grew = true
+        }
+        if (entry.to > winTo) {
+          winTo = entry.to
+          grew = true
+        }
+      }
+    }
+    if (winFrom <= 0 && winTo >= doc.length) return buildFull(tr.state)
+    const fresh = scanRange(tr.state, doc.lineAt(winFrom).number, doc.lineAt(winTo).number, {})
+    // 窗口末尾的块可能继续向后延伸（比如刚粘进来的表格），右侧旧块必须让位
+    let ownedTo = winTo
+    for (const entry of fresh) if (entry.to > ownedTo) ownedTo = entry.to
+    const kept = mapped.filter((entry) => entry.to < winFrom || entry.from > ownedTo)
+    return blockStateOf([...kept, ...fresh].sort((left, right) => left.from - right.from))
+  }
+
+  return StateField.define<BlockState>({
+    create: (state) => buildFull(state),
+    update: (value, tr) => (tr.docChanged ? rebuild(value, tr) : value),
+    provide: (field) => EditorView.decorations.from(field, (value) => value.decos),
   })
 }
 
@@ -716,6 +882,89 @@ function splitRow(text: string): string[] {
   return cells
 }
 
+const CELL_TAG_WHITELIST = ['u', 'b', 'i', 'sub', 'sup', 'mark', 'code', 'strong', 'em', 's', 'del', 'br']
+
+function escapeCellHtml(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+}
+
+/**
+ * 表格单元格的行内渲染：先整体做 HTML 转义，再放行少量安全标签和行内标记。
+ * 之前直接删掉 * _ ` 会把 **粗体**、*斜体*、行内代码整段吃掉。
+ */
+function cellInlineHtml(cell: string): string {
+  let html = escapeCellHtml(cell)
+  // 用户写的 <u>…</u> 之类白名单标签先转义回来，其余标签保持字面量
+  for (const tag of CELL_TAG_WHITELIST) {
+    html = html.replace(new RegExp('&lt;(/?)' + tag + '&gt;', 'gi'), '<' + '$1' + tag + '>')
+  }
+  html = html
+    .replace(/\*\*([^\n]+?)\*\*/g, '<strong>$1</strong>')
+    .replace(/(^|[^\w*])\*([^\s*][^*\n]*?)\*(?![\w*])/g, '$1<em>$2</em>')
+    .replace(/__([^\n_]+?)__/g, '<strong>$1</strong>')
+    .replace(/(^|[^\w_])_([^\s_][^_\n]*?)_(?![\w_])/g, '$1<em>$2</em>')
+    .replace(/~~([^\n]+?)~~/g, '<s>$1</s>')
+    .replace(/==([^\n]+?)==/g, '<mark>$1</mark>')
+    .replace(new RegExp('(^|[^`])`([^`\n]+?)`(?!`)', 'g'), '$1<code>$2</code>')
+  return html
+}
+
+/** 块级 widget 的公共键盘行为：Tab 能进来，Esc 回到正文对应位置 */
+function focusableBlock(el: HTMLElement, role: string, label: string, onActivate?: () => void) {
+  el.tabIndex = 0
+  el.setAttribute('role', role)
+  el.setAttribute('aria-label', label)
+  el.dataset.blockWidget = 'true'
+  el.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      returnToEditor(el)
+      return
+    }
+    if (onActivate && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault()
+      event.stopPropagation()
+      onActivate()
+    }
+  })
+}
+
+/**
+ * 回到块首行：用 DOM 位置反查当前文档坐标，而不是用 widget 构建时记下的 from
+ * （增量更新后 widget 上的 from 可能已经过期）。
+ */
+function returnToEditor(el: HTMLElement) {
+  const view = EditorView.findFromDOM(el)
+  if (!view) return
+  let pos = view.state.selection.main.head
+  try {
+    pos = view.state.doc.lineAt(view.posAtDOM(el)).from
+  } catch {
+    pos = view.state.selection.main.head
+  }
+  view.dispatch({ selection: { anchor: pos }, effects: EditorView.scrollIntoView(pos, { y: 'center' }) })
+  view.focus()
+}
+
+/**
+ * 取 widget 当前在文档里的坐标：widget 上的 from/to 是构建时的快照，
+ * 上方内容增删后就偏了。用 DOM 反查起点，长度按快照差值推算
+ * （块内被改过会整块重建，所以留下的 widget 内部长度不变）。
+ */
+function widgetBlockRange(el: HTMLElement, from: number, to: number): { from: number; to: number } {
+  const view = EditorView.findFromDOM(el)
+  if (!view) return { from, to }
+  let start = from
+  try {
+    start = view.posAtDOM(el)
+  } catch {
+    return { from, to }
+  }
+  const end = Math.min(view.state.doc.length, start + Math.max(0, to - from))
+  return { from: start, to: end }
+}
+
 class BlockMathWidget extends WidgetType {
   constructor(private expr: string) { super() }
   eq(other: BlockMathWidget) { return other.expr === this.expr }
@@ -727,6 +976,8 @@ class BlockMathWidget extends WidgetType {
     } catch {
       wrap.textContent = this.expr
     }
+    // 公式块可聚焦：Tab 能停在这里，Esc 回正文，避免编辑器把 Tab 全部吞掉
+    focusableBlock(wrap, 'figure', '公式预览：按 Esc 返回正文')
     return wrap
   }
   ignoreEvent() { return true }
@@ -857,13 +1108,19 @@ class MermaidWidget extends WidgetType {
           if (body.isConnected) body.textContent = 'Mermaid 语法有误，切到源码模式检查一下。'
         })
     }
+    const open = () => {
+      const range = widgetBlockRange(wrap, this.from, this.to)
+      this.onEdit?.({ from: range.from, to: range.to, code: this.code })
+    }
     const edit = (e: Event) => {
       e.preventDefault()
       e.stopPropagation()
-      this.onEdit?.({ from: this.from, to: this.to, code: this.code })
+      open()
     }
-    ;(wrap as any).__inkspireEdit = () => this.onEdit?.({ from: this.from, to: this.to, code: this.code })
+    ;(wrap as any).__inkspireEdit = open
     wrap.addEventListener('mousedown', edit)
+    // 可聚焦：Tab 进入，Esc 回正文，回车/空格打开源码编辑
+    focusableBlock(wrap, 'figure', 'Mermaid 图解预览：按 Esc 返回正文，回车编辑源码', open)
     outer.appendChild(wrap)
     return outer
   }
@@ -897,7 +1154,8 @@ class TableWidget extends WidgetType {
     const htr = document.createElement('tr')
     header.forEach((cell, i) => {
       const th = document.createElement('th')
-      th.textContent = cell.replace(/[*_`]/g, '')
+      // 保留 **粗体**、*斜体*、行内代码：只做安全转义，不再把标记字符删掉
+      th.innerHTML = cellInlineHtml(cell)
       if (this.aligns[i]) th.style.textAlign = this.aligns[i]
       htr.appendChild(th)
     })
@@ -908,7 +1166,7 @@ class TableWidget extends WidgetType {
       const tr = document.createElement('tr')
       row.forEach((cell, i) => {
         const td = document.createElement('td')
-        td.textContent = cell.replace(/[*_`]/g, '')
+        td.innerHTML = cellInlineHtml(cell)
         if (this.aligns[i]) td.style.textAlign = this.aligns[i]
         tr.appendChild(td)
       })
@@ -931,6 +1189,10 @@ class TableWidget extends WidgetType {
       e.preventDefault()
       e.stopPropagation()
     })
+    const open = () => {
+      const range = widgetBlockRange(wrap, this.from, this.to)
+      this.onEdit?.({ from: range.from, to: range.to, rows: this.rows, aligns: this.aligns })
+    }
     const edit = (e: Event) => {
       if (rightPressed) return
       if (e instanceof MouseEvent && (e.button !== 0 || e.ctrlKey)) return
@@ -938,11 +1200,13 @@ class TableWidget extends WidgetType {
       if (Date.now() - lastContext < 450) return
       e.preventDefault()
       e.stopPropagation()
-      this.onEdit?.({ from: this.from, to: this.to, rows: this.rows, aligns: this.aligns })
+      open()
     }
-    ;(wrap as any).__inkspireEdit = () => this.onEdit?.({ from: this.from, to: this.to, rows: this.rows, aligns: this.aligns })
+    ;(wrap as any).__inkspireEdit = open
     wrap.addEventListener('mousedown', edit)
     wrap.addEventListener('click', edit)
+    // 表格块可聚焦：Tab 进入后编辑器不再劫持 Tab，Esc 回正文，回车打开编辑
+    focusableBlock(wrap, 'group', '表格预览：按 Esc 返回正文，回车编辑表格', open)
     outer.appendChild(wrap)
     return outer
   }

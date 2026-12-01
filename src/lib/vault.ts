@@ -114,8 +114,8 @@ export interface VaultState {
   toast: { id: string; text: string; kind: 'info' | 'success' | 'error' } | null
   saving: boolean
   savingDocId: string | null
-  /** 最近一次保存失败的文档；顶栏据此显示可重试的错误态 */
-  saveErrorDocId: string | null
+  /** 每个文档最近一次保存失败的信息；顶栏与全局横幅据此提示，重试成功后自动清除 */
+  saveErrors: Record<string, { message: string; at: number }>
   savedAt: number
   savedAtByDoc: Record<string, number>
   aiBusy: boolean
@@ -305,7 +305,7 @@ export class Vault {
     toast: null,
     saving: false,
     savingDocId: null,
-    saveErrorDocId: null,
+    saveErrors: {},
     savedAt: 0,
     savedAtByDoc: {},
     aiBusy: false,
@@ -329,6 +329,13 @@ export class Vault {
   private saveQueues = new Map<string, Promise<boolean>>()
   private removing = new Set<string>()
   discardPending = false
+  /** 由外壳注入：写盘前先把编辑器里没落盘的内容写进 state（重命名/删除/导入等操作前调用） */
+  flushHook: (() => Promise<unknown>) | null = null
+
+  /** 还没保存成功的文档数量，外壳用它显示全局横幅 */
+  get saveErrorCount(): number {
+    return Object.keys(this.state.saveErrors).length
+  }
 
   setBlocks(path: string, blocks: RustBlock[]) {
     this.set({ blocksByPath: { ...this.state.blocksByPath, [path]: blocks } })
@@ -602,7 +609,8 @@ export class Vault {
       await platform.saveSettings({ ...settings, ai: { ...settings.ai, keys: remainingKeys, apiKey: remainingApiKey } })
     }
 
-    const files = await platform.vaultList()
+    const listing = await platform.vaultList()
+    const files = listing.files
     const metaMap = new Map((metas ?? []).map((m) => [m.path, m]))
     let list: Document[]
     const seeded = localStorage.getItem('inkspire:seeded') === '1'
@@ -666,6 +674,13 @@ export class Vault {
       vaultRoot: info?.root,
     })
     if (active) this.pushRecent(active.id)
+    if (listing.skipped.length) {
+      const names = listing.skipped.slice(0, 3).map((s) => s.path).join('、')
+      this.flash(
+        `${listing.skipped.length} 篇文档没能读取（${names}${listing.skipped.length > 3 ? ' 等' : ''}），已暂时跳过；修复文件权限或编码后重新打开即可`,
+        'error',
+      )
+    }
     if (settings.showPet) void platform.petOpen()
     else void platform.petClose()
     void platform.indexRebuild().catch(() => undefined)
@@ -712,6 +727,8 @@ export class Vault {
       if (settings.showPet) void platform.petOpen()
       else void platform.petClose()
     }
+    // 桌宠是独立窗口，主题变化只能靠事件通知
+    if (patch.theme !== undefined && isTauri) void platform.emit('inkspire:theme', { theme: settings.theme })
     this.scheduleSettingsPersist()
   }
 
@@ -1306,16 +1323,19 @@ export class Vault {
       while (versions.length > 40) versions.shift()
     }
     let updatedAt = now
-    const previousError = this.state.saveErrorDocId && this.state.saveErrorDocId !== id ? this.state.saveErrorDocId : null
-    this.set({ savingDocId: id, saveErrorDocId: previousError })
+    this.set({ savingDocId: id })
     try {
       if (isTauri) {
         const res = await platform.vaultWrite(doc.path, content)
         updatedAt = res.modified || now
       }
     } catch (e: any) {
-      this.set({ savingDocId: null, saveErrorDocId: id })
-      this.flash(`保存失败：${e?.message ?? e}`, 'error')
+      const message = String(e?.message ?? e)
+      this.set({
+        savingDocId: null,
+        saveErrors: { ...this.state.saveErrors, [id]: { message, at: Date.now() } },
+      })
+      this.flash(`《${doc.title}》保存失败：${message}`, 'error')
       return false
     }
     // await 期间用户可能点了收藏/回滚；用最新内存文档合并元数据，避免旧快照覆盖。
@@ -1341,7 +1361,7 @@ export class Vault {
       savedAt: updatedAt,
       savedAtByDoc: { ...this.state.savedAtByDoc, [id]: updatedAt },
       savingDocId: null,
-      saveErrorDocId: this.state.saveErrorDocId === id ? null : this.state.saveErrorDocId,
+      saveErrors: Object.fromEntries(Object.entries(this.state.saveErrors).filter(([key]) => key !== id)),
     })
     if (!isTauri) await idb.put('docs', next)
     this.persistMeta(next)
@@ -1349,13 +1369,17 @@ export class Vault {
   }
 
   /** 桌面端：重新扫描磁盘，合并外部修改（iCloud / Git / 其它编辑器） */
-  async refreshFromDisk(): Promise<{ changed: number; added: number; removed: number; activeChanged: boolean }> {
-    if (!isTauri) return { changed: 0, added: 0, removed: 0, activeChanged: false }
-    const [files, metas, dirs] = await Promise.all([
+  async refreshFromDisk(): Promise<{ changed: number; added: number; removed: number; activeChanged: boolean; skipped: number }> {
+    if (!isTauri) return { changed: 0, added: 0, removed: 0, activeChanged: false, skipped: 0 }
+    const [listing, metas, dirs] = await Promise.all([
       platform.vaultList(),
       idb.getAll<DocMetaCache>('meta'),
       platform.vaultDirs().catch(() => [] as string[]),
     ])
+    const files = listing.files
+    // 读不出来的文件（超大 / 权限 / 编码问题）不能当成"磁盘上被删了"，
+    // 否则内存里的正文、版本快照和收藏会被一次性清空。
+    const unreadable = new Set(listing.skipped.map((s) => s.path))
     const metaMap = new Map((metas ?? []).map((m) => [m.path, m]))
     const prev = new Map(this.state.docs.map((d) => [d.path, d]))
     const nextPaths = new Set(files.map((f) => f.path))
@@ -1369,6 +1393,8 @@ export class Vault {
         added += 1
         return fresh
       }
+      // 还有没落盘的编辑、或上次保存失败：内存里的内容比磁盘新，先不要用磁盘覆盖
+      if (this.state.saveErrors[old.id] || this.state.savingDocId === old.id) return old
       changed += 1
       return {
         ...fresh,
@@ -1377,9 +1403,13 @@ export class Vault {
         versions: old.versions,
       }
     })
+    for (const path of unreadable) {
+      const old = prev.get(path)
+      if (old) next.push(old)
+    }
     let removed = 0
     for (const path of prev.keys()) {
-      if (!nextPaths.has(path)) removed += 1
+      if (!nextPaths.has(path) && !unreadable.has(path)) removed += 1
     }
     next.sort((a, b) => b.updatedAt - a.updatedAt)
     const folders = [...new Set([...dirs, ...next.flatMap((d) => d.path.split('/').slice(0, -1).map((_, i, arr) => arr.slice(0, i + 1).join('/')))])]
@@ -1395,7 +1425,7 @@ export class Vault {
       savedAt: active?.updatedAt ?? 0,
     })
     if (active) localStorage.setItem('inkspire:lastDoc', active.path)
-    return { changed, added, removed, activeChanged }
+    return { changed, added, removed, activeChanged, skipped: listing.skipped.length }
   }
 
   async renameFolder(path: string, rawName: string) {
@@ -1479,8 +1509,15 @@ export class Vault {
     window.dispatchEvent(new Event('inkspire:vault-restored'))
   }
 
-  async rename(id: string, newPath: string) {    const doc = this.getDoc(id)
+  async rename(id: string, newPath: string) {
+    // 先把编辑器里没落盘的内容写进 state，否则重命名会用旧正文覆盖新内容
+    await this.flushHook?.().catch(() => undefined)
+    const doc = this.getDoc(id)
     if (!doc) return
+    if (this.state.saveErrors[id]) {
+      this.flash('当前文档还没保存成功，先处理保存错误再重命名', 'error')
+      return
+    }
     const raw = ensureMd(newPath)
     // 侧栏只显示文件名时，重命名必须留在原文件夹里；带 / 的输入才按完整路径处理。
     let path = raw
@@ -1510,12 +1547,19 @@ export class Vault {
     if (isTauri) {
       try {
         await platform.vaultRename(doc.path, path)
-        await platform.vaultWrite(path, content)
-        await idb.del('meta', doc.path)
       } catch (e: any) {
         this.flash(e?.message ?? '重命名失败', 'error')
         return
       }
+      try {
+        await platform.vaultWrite(path, content)
+      } catch (e: any) {
+        // 正文写回失败就把文件挪回去，避免新旧两份文件名各留一半
+        await platform.vaultRename(path, doc.path).catch(() => undefined)
+        this.flash(`重命名失败，已还原原文件名：${e?.message ?? e}`, 'error')
+        return
+      }
+      await idb.del('meta', doc.path).catch(() => undefined)
     }
     const order = { ...this.state.treeOrder }
     if (order[doc.path] !== undefined) {
@@ -1563,7 +1607,8 @@ export class Vault {
       const order = { ...this.state.treeOrder }
       delete order[doc.path]
       this.persistTreeOrder(order)
-      this.set({ docs: remaining })
+      const saveErrors = Object.fromEntries(Object.entries(this.state.saveErrors).filter(([key]) => key !== id))
+      this.set({ docs: remaining, saveErrors })
       if (!isTauri) await idb.del('docs', id)
       if (this.state.activeId === id) {
         const next = remaining[0]
@@ -1863,6 +1908,8 @@ export class Vault {
       return
     }
 
+    await this.flushHook?.().catch(() => undefined)
+    let archived = 0
     if (isTauri) {
       // 桌面端必须写回磁盘，否则重启后磁盘会覆盖 IndexedDB，恢复内容直接消失
       for (const d of docs) {
@@ -1870,8 +1917,15 @@ export class Vault {
         await idb.put('meta', { path: d.path, favorite: d.favorite, versions: d.versions, createdAt: d.createdAt })
       }
       const keep = new Set(docs.map((d) => d.path))
+      // 备份之外的文档不再直接销毁：vault_delete 会把它们挪进 vault/.trash，之后还能找回
       for (const old of this.state.docs) {
-        if (!keep.has(old.path)) await platform.vaultDelete(old.path).catch(() => undefined)
+        if (keep.has(old.path)) continue
+        try {
+          await platform.vaultDelete(old.path)
+          archived += 1
+        } catch (e) {
+          console.warn('[backup] archive failed', old.path, e)
+        }
       }
     } else {
       await idb.clear('docs')
@@ -1879,7 +1933,15 @@ export class Vault {
     }
 
     if (data.settings) {
-      const settings = { ...DEFAULT_SETTINGS, ...data.settings, ai: { ...DEFAULT_SETTINGS.ai, ...(data.settings.ai ?? {}), apiKey: '', keys: {} } }
+      // 备份里的保存位置只描述导出时那台机器；恢复时沿用当前 vaultPath，避免文档被写回旧目录
+      const restored: Partial<AppSettings> = { ...data.settings }
+      delete restored.vaultPath
+      const settings = {
+        ...DEFAULT_SETTINGS,
+        ...restored,
+        vaultPath: this.state.settings.vaultPath,
+        ai: { ...DEFAULT_SETTINGS.ai, ...(restored.ai ?? {}), apiKey: '', keys: {} },
+      }
       this.applyTheme(settings)
       await idb.put('settings', settings, 'app')
       await platform.saveSettings(isTauri ? { ...settings, ai: { ...settings.ai, keys: {}, apiKey: '' } } : settings)
@@ -1913,7 +1975,10 @@ export class Vault {
     })
     if (active) localStorage.setItem('inkspire:lastDoc', active.id)
     window.dispatchEvent(new CustomEvent('inkspire:vault-restored'))
-    this.flash(`已恢复 ${docs.length} 篇文档${isTauri ? '并写回 vault' : ''}`, 'success')
+    this.flash(
+      `已恢复 ${docs.length} 篇文档${isTauri ? '并写回 vault' : ''}${archived ? `；另有 ${archived} 篇不在备份中，已归档到 .trash` : ''}`,
+      'success',
+    )
   }
 
   async exportBackup() {

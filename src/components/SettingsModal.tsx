@@ -692,7 +692,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                       if (!Array.isArray(data.docs)) throw new Error('备份文件格式不正确')
                       const ok = await confirmDialog({
                         title: '恢复备份',
-                        message: `将用备份中的 ${data.docs.length} 篇文档覆盖当前数据，此操作不可撤销。`,
+                        message: `将用备份中的 ${data.docs.length} 篇文档覆盖当前内容；备份里没有的文档不会删除，会移进 vault/.trash 归档；保存位置沿用当前设置。`,
                         confirmText: '覆盖恢复',
                         danger: true,
                       })

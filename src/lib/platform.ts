@@ -21,6 +21,12 @@ export interface VaultFile {
   size: number
 }
 
+/** 一次扫描的结果：没能读入的文件单独列出，前端据此提示而不是当成"已删除" */
+export interface VaultListResult {
+  files: VaultFile[]
+  skipped: { path: string; reason: string }[]
+}
+
 export interface VaultInfo {
   root: string
   files: number
@@ -101,9 +107,12 @@ export const platform = {
     return invoke<VaultInfo>('vault_root_info')
   },
 
-  async vaultList(): Promise<VaultFile[]> {
-    if (!isTauri) return []
-    return invoke<VaultFile[]>('vault_list')
+  async vaultList(): Promise<VaultListResult> {
+    if (!isTauri) return { files: [], skipped: [] }
+    // 旧后端直接返回数组，新后端返回 { files, skipped }，两种都兼容
+    const res = await invoke<VaultFile[] | VaultListResult>('vault_list')
+    if (Array.isArray(res)) return { files: res, skipped: [] }
+    return { files: res?.files ?? [], skipped: res?.skipped ?? [] }
   },
 
   async vaultSignature(): Promise<VaultSignature> {
@@ -203,6 +212,12 @@ export const platform = {
   async petActivate(): Promise<void> {
     if (!isTauri) return
     await invoke('pet_activate')
+  },
+
+  /** 记住桌宠被拖到哪里，下次打开按这个位置出现；失败不打扰用户 */
+  async petSavePos(x: number, y: number): Promise<void> {
+    if (!isTauri) return
+    await invoke('pet_save_pos', { x, y })
   },
 
   async startWindowDrag(): Promise<void> {

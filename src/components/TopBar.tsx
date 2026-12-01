@@ -27,7 +27,9 @@ export function TopBar({ onNewDoc, onOpenImport, onOpenSettings, onOpenPalette, 
   const state = useVault()
   const doc = state.docs.find((d) => d.id === state.activeId)
   const saving = doc ? state.savingDocId === doc.id : false
-  const failed = doc ? state.saveErrorDocId === doc.id : false
+  const saveError = doc ? state.saveErrors[doc.id] : undefined
+  const failed = Boolean(saveError)
+  const errorCount = Object.keys(state.saveErrors).length
   const savedAt = doc ? state.savedAtByDoc[doc.id] ?? doc.updatedAt : 0
   const dark = state.settings.theme === 'night'
 
@@ -52,7 +54,12 @@ export function TopBar({ onNewDoc, onOpenImport, onOpenSettings, onOpenPalette, 
           <span className="title">{doc?.title ?? '未打开文档'}</span>
         </div>
         {doc && (failed ? (
-          <button type="button" className="save-hint failed" onClick={onRetrySave} data-tip="保存失败，点击重试">
+          <button
+            type="button"
+            className="save-hint failed"
+            onClick={onRetrySave}
+            data-tip={errorCount > 1 ? `${errorCount} 篇文档保存失败：${saveError?.message ?? '未知原因'}，点击重试` : `保存失败：${saveError?.message ?? '未知原因'}，点击重试`}
+          >
             保存失败 · 重试
           </button>
         ) : (

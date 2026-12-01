@@ -303,10 +303,23 @@ pub async fn vault_signature(app: AppHandle) -> Result<VaultSignature, String> {
     })
 }
 
+#[derive(Serialize)]
+pub struct VaultSkipped {
+    pub path: String,
+    pub reason: String,
+}
+
+#[derive(Serialize)]
+pub struct VaultListResult {
+    pub files: Vec<VaultFile>,
+    pub skipped: Vec<VaultSkipped>,
+}
+
 #[tauri::command]
-pub async fn vault_list(app: AppHandle) -> Result<Vec<VaultFile>, String> {
+pub async fn vault_list(app: AppHandle) -> Result<VaultListResult, String> {
     let root = vault_root(&app)?;
-    let mut out = Vec::new();
+    let mut files = Vec::new();
+    let mut skipped = Vec::new();
     for entry in WalkDir::new(&root)
         .max_depth(8)
         .into_iter()
@@ -317,7 +330,7 @@ pub async fn vault_list(app: AppHandle) -> Result<Vec<VaultFile>, String> {
         })
         .filter_map(|e| e.ok())
     {
-        if out.len() >= MAX_FILES {
+        if files.len() >= MAX_FILES {
             break;
         }
         if !entry.file_type().is_file() {
@@ -327,26 +340,40 @@ pub async fn vault_list(app: AppHandle) -> Result<Vec<VaultFile>, String> {
         if path.extension().map(|x| x != "md").unwrap_or(true) {
             continue;
         }
+        let rel = to_posix(&root, path);
         let meta = match entry.metadata() {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(e) => {
+                // 不再静默丢文件：读不出来的都要让用户看见。
+                skipped.push(VaultSkipped {
+                    path: rel,
+                    reason: format!("读取失败：{e}"),
+                });
+                continue;
+            }
         };
         if meta.len() > MAX_BYTES {
+            skipped.push(VaultSkipped {
+                path: rel,
+                reason: "文件超过 4MB，未加载".into(),
+            });
             continue;
         }
-        let content = match fs::read_to_string(path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        out.push(VaultFile {
-            path: to_posix(&root, path),
-            content,
-            modified: modified_ms(&meta),
-            size: meta.len(),
-        });
+        match fs::read_to_string(path) {
+            Ok(content) => files.push(VaultFile {
+                path: rel,
+                content,
+                modified: modified_ms(&meta),
+                size: meta.len(),
+            }),
+            Err(e) => skipped.push(VaultSkipped {
+                path: rel,
+                reason: format!("读取失败：{e}"),
+            }),
+        }
     }
-    out.sort_by(|a, b| b.modified.cmp(&a.modified));
-    Ok(out)
+    files.sort_by(|a, b| b.modified.cmp(&a.modified));
+    Ok(VaultListResult { files, skipped })
 }
 
 #[tauri::command]
@@ -373,26 +400,29 @@ pub async fn vault_write(window: WebviewWindow, app: AppHandle, path: String, co
         fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
     }
     // 原子写：唯一临时名 + 进程内串行，避免并发保存互相覆盖 tmp。
-    let _guard = WRITE_LOCK.lock().map_err(|_| "写盘锁已损坏".to_string())?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stamp = std::time::SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp = full.with_extension(format!("md.{stamp}.{seq}.tmp"));
-    // create_new 拒绝已存在的路径，避免临时名被预先替换成符号链接。
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(|e| format!("创建临时文件失败: {e}"))?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("写入失败: {e}"))?;
-    file.sync_all().map_err(|e| format!("刷盘失败: {e}"))?;
-    drop(file);
-    fs::rename(&tmp, &full).map_err(|e| format!("保存失败: {e}"))?;
-    let meta = fs::metadata(&full).map_err(|e| e.to_string())?;
-    let modified = modified_ms(&meta);
+    // 索引写入必须放在这段临界区之外：写盘锁不该陪着等 SQLite。
+    let (modified, size) = {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "写盘锁已损坏".to_string())?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = full.with_extension(format!("md.{stamp}.{seq}.tmp"));
+        // create_new 拒绝已存在的路径，避免临时名被预先替换成符号链接。
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("创建临时文件失败: {e}"))?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("写入失败: {e}"))?;
+        file.sync_all().map_err(|e| format!("刷盘失败: {e}"))?;
+        drop(file);
+        fs::rename(&tmp, &full).map_err(|e| format!("保存失败: {e}"))?;
+        let meta = fs::metadata(&full).map_err(|e| e.to_string())?;
+        (modified_ms(&meta), meta.len())
+    };
     // 同步全文索引（失败不影响写盘，但必须留日志，不能静默落后）
     if let Err(e) = crate::index::upsert_doc(&app, &path, &content, modified) {
         eprintln!("[index] upsert failed for {path}: {e}");
@@ -400,21 +430,96 @@ pub async fn vault_write(window: WebviewWindow, app: AppHandle, path: String, co
     Ok(WriteResult {
         path,
         modified,
-        size: meta.len(),
+        size,
     })
+}
+
+/// 用系统 date 取本地时间，避免为一个时间戳引入时区依赖。
+fn local_stamp() -> String {
+    if let Ok(out) = std::process::Command::new("date").arg("+%Y%m%d-%H%M%S").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if s.len() == 15 && s.chars().all(|c| c.is_ascii_digit() || c == '-') {
+                return s;
+            }
+        }
+    }
+    // 兜底：date 不可用时退回 UTC，归档不能因为取时间失败而失败。
+    let secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let (y, mo, d) = civil_from_days(days);
+    format!(
+        "{y:04}{mo:02}{d:02}-{:02}{:02}{:02}",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
+}
+
+/// Howard Hinnant 的 civil_from_days：Unix 天数 → (年, 月, 日)。
+fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// 归档到 <root>/.trash/docs/<时间戳>/<原相对路径>，保留目录结构。
+fn archive_doc(root: &Path, rel: &str, src: &Path) -> Result<PathBuf, String> {
+    let rel = rel.replace('\\', "/");
+    if rel.is_empty() || Path::new(&rel).is_absolute() || rel.split('/').any(|p| p.is_empty() || p == "..") {
+        return Err("非法路径".into());
+    }
+    let base = root.join(".trash").join("docs");
+    // 同一秒内删多篇时加序号，避免互相覆盖。
+    let mut stamp = local_stamp();
+    let mut n = 2;
+    while base.join(&stamp).exists() {
+        stamp = format!("{}-{}", local_stamp(), n);
+        n += 1;
+    }
+    let target = base.join(stamp).join(Path::new(&rel));
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建归档目录失败: {e}"))?;
+    }
+    // 同一文件系统内 rename 是原子的；跨设备的 vault 退化成 copy + remove。
+    match fs::rename(src, &target) {
+        Ok(()) => Ok(target),
+        Err(_) => {
+            fs::copy(src, &target).map_err(|e| format!("归档复制失败: {e}"))?;
+            fs::remove_file(src).map_err(|e| format!("归档后删除原文件失败: {e}"))?;
+            Ok(target)
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn vault_delete(window: WebviewWindow, app: AppHandle, path: String) -> Result<(), String> {
     ensure_main(&window)?;
     let root = vault_root(&app)?;
+    // safe_join 会校验相对路径、.md 后缀，并逐段拒绝符号链接
     let full = safe_join(&root, &path)?;
-    fs::remove_file(full).map_err(|e| format!("删除失败: {e}"))?;
+    // 删除改成归档：用户误删还能从 .trash/docs 找回。.trash 是隐藏目录，vault_list 直接跳过。
+    let archived = archive_doc(&root, &path, &full);
+    if let Err(e) = &archived {
+        eprintln!("[vault] archive failed for {path}: {e}");
+    }
+    // 归档成败都要清索引和内存态，不能留下搜得到但打不开的条目。
     if let Err(e) = crate::index::remove_doc(&app, &path) {
         eprintln!("[index] remove failed for {path}: {e}");
     }
     crate::doc::forget(&path);
-    Ok(())
+    archived.map(|_| ())
 }
 
 #[tauri::command]

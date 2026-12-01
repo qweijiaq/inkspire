@@ -1,15 +1,15 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Compartment, EditorState, StateEffect, StateField } from '@codemirror/state'
+import { Compartment, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state'
 import { EditorView, keymap, drawSelection, placeholder, Decoration, ViewPlugin, WidgetType, type DecorationSet } from '@codemirror/view'
-import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
+import { defaultKeymap, history, historyKeymap, indentLess, indentMore, isolateHistory } from '@codemirror/commands'
 import { markdown, markdownKeymap } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { languages } from '@codemirror/language-data'
 import { search, searchKeymap } from '@codemirror/search'
 import { autocompletion, closeBrackets, closeBracketsKeymap, type CompletionContext } from '@codemirror/autocomplete'
-import { livePreview, type MermaidEditPayload, type TableEditPayload } from '../editor/livePreview'
+import { livePreview, scanDocHeadings, type MermaidEditPayload, type TableEditPayload } from '../editor/livePreview'
 import { BlockEditor, type BlockEditState } from './BlockEditor'
 import { CardEditor, type CardDraft } from './CardEditor'
 import { addCard, loadLearning, staleCards } from '../lib/learning'
@@ -18,7 +18,7 @@ import { loadMemories } from '../lib/memories'
 import { vault, useVault } from '../store'
 import { isTauri, platform } from '../lib/platform'
 import { Momo } from './Momo'
-import { buildMessages, streamChat } from '../lib/ai'
+import { EMPTY_RESPONSE_MESSAGE, buildMessages, isEmptyResponseError, streamChat } from '../lib/ai'
 import { useOutsideClose } from './ui/popover'
 import { Icon, type IconName } from './ui/Icon'
 import { apiKeyFor, needsApiKey } from '../lib/providers'
@@ -52,7 +52,63 @@ const inkHighlight = HighlightStyle.define([
   { tag: tags.strong, fontWeight: '800' },
 ])
 
-const ghostEffect = StateEffect.define<{ from: number; text: string } | null>()
+/** 幽灵建议的位置必须在事务里跟着文档走，文本增量只换 widget */
+interface GhostSpec {
+  from?: number
+  to?: number
+  text: string
+}
+
+interface GhostState {
+  from: number
+  to: number
+  text: string
+  decos: DecorationSet
+}
+
+function clampPos(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max))
+}
+
+/**
+ * 块编辑器写回前重新定位：from/to 是打开编辑器时的快照，文档改过就不能直接拿来写。
+ * 原位文本仍然一致就用原位；否则按原文在文档里重新查找（多处时取离原位最近的）。
+ */
+function locateBlockRange(full: string, from: number, to: number, original: string): { from: number; to: number } | null {
+  const start = clampPos(from, 0, full.length)
+  const end = clampPos(to, start, full.length)
+  if (!original) return { from: start, to: end }
+  if (full.slice(start, end) === original) return { from: start, to: end }
+  let best = -1
+  let at = full.indexOf(original)
+  while (at >= 0) {
+    if (best < 0 || Math.abs(at - start) < Math.abs(best - start)) best = at
+    at = full.indexOf(original, at + original.length)
+  }
+  if (best < 0) return null
+  return { from: best, to: best + original.length }
+}
+
+/** 大纲高亮用：标题列表按 doc 对象缓存，滚动时不重复扫全文 */
+const headingCache = new WeakMap<object, { line: number; text: string }[]>()
+
+function headingsOfDoc(doc: EditorState['doc']): { line: number; text: string }[] {
+  const key = doc as unknown as object
+  const cached = headingCache.get(key)
+  if (cached) return cached
+  const list = scanDocHeadings(doc).map((h) => ({ line: h.line, text: h.text }))
+  headingCache.set(key, list)
+  return list
+}
+
+/** 在指定位置插入整段文字：按上文补齐空行，避免和上一行粘成一段 */
+function blockInsert(full: string, at: number, text: string, trailing: boolean): string {
+  const before = full.slice(Math.max(0, at - 2), at)
+  const prefix = at === 0 || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n'
+  return prefix + text + (trailing ? '\n\n' : '')
+}
+
+const ghostEffect = StateEffect.define<GhostSpec | null>()
 
 class GhostWidget extends WidgetType {
   constructor(readonly text: string) {
@@ -73,23 +129,43 @@ class GhostWidget extends WidgetType {
   }
 }
 
-const ghostField = StateField.define<DecorationSet>({
-  create: () => Decoration.none,
+const ghostField = StateField.define<GhostState | null>({
+  create: () => null,
   update(value, tr) {
-    let next = value.map(tr.changes)
+    // 先把旧建议整体映射进新文档坐标：用户继续输入后，建议仍然贴在那段话末尾
+    let next = value
+    if (next) {
+      next = {
+        from: tr.changes.mapPos(next.from, -1),
+        to: tr.changes.mapPos(next.to, 1),
+        text: next.text,
+        decos: next.decos.map(tr.changes),
+      }
+    }
     for (const effect of tr.effects) {
       if (!effect.is(ghostEffect)) continue
-      if (!effect.value || !effect.value.text) return Decoration.none
-      const at = Math.max(0, Math.min(effect.value.from, tr.state.doc.length))
-      const line = tr.state.doc.lineAt(at)
-      const anchor = line.to < tr.state.doc.length ? line.to + 1 : line.to
-      next = Decoration.set([
-        Decoration.widget({ widget: new GhostWidget(effect.value.text), side: 1 }).range(anchor),
-      ])
+      if (!effect.value || !effect.value.text) {
+        next = null
+        continue
+      }
+      const doc = tr.state.doc
+      const spec = effect.value
+      const from = clampPos(spec.from ?? next?.from ?? tr.state.selection.main.head, 0, doc.length)
+      const to = clampPos(spec.to ?? next?.to ?? from, from, doc.length)
+      const line = doc.lineAt(to)
+      const anchor = line.to < doc.length ? line.to + 1 : line.to
+      next = {
+        from,
+        to,
+        text: spec.text,
+        decos: Decoration.set([
+          Decoration.widget({ widget: new GhostWidget(spec.text), side: 1 }).range(anchor),
+        ]),
+      }
     }
     return next
   },
-  provide: (field) => EditorView.decorations.from(field),
+  provide: (field) => EditorView.decorations.from(field, (value) => value?.decos ?? Decoration.none),
 })
 
 export interface EditorHandle {
@@ -317,12 +393,18 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   const aiBtnRef = useRef<HTMLButtonElement | null>(null)
   const lastRunRef = useRef<{ mode: string; instruction?: string } | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  /** 幽灵建议当前对应的建议 id：只有换建议时才重发坐标 */
+  const ghostIdRef = useRef<string | null>(null)
+  /** 块编辑器打开时的原文快照，写回前用它重新定位块范围 */
+  const blockEditAnchor = useRef<{ kind: 'table' | 'mermaid'; text: string } | null>(null)
   const deltaBuf = useRef('')
   const deltaRaf = useRef(0)
   const selTimer = useRef(0)
   const selectingRef = useRef(false)
   const lastSelKey = useRef('')
   const readingTimer = useRef(0)
+  /** 上次广播出去的当前标题，供大纲高亮去重 */
+  const lastActiveHeading = useRef<{ line: number; text: string }>({ line: 0, text: '' })
   const rustRev = useRef(0)
   const rustQueue = useRef<Promise<void>>(Promise.resolve())
   const frameRef = useRef(0)
@@ -361,8 +443,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     () =>
       livePreview({
         resolvedTitles: () => new Set(vault.state.docs.map((d) => d.title.toLowerCase())),
-        onEditTable: (payload: TableEditPayload) => setBlockEdit({ kind: 'table', ...payload }),
-        onEditMermaid: (payload: MermaidEditPayload) => setBlockEdit({ kind: 'mermaid', ...payload }),
+        onEditTable: (payload: TableEditPayload) => {
+          // 打开块编辑器时记下原文快照：写回前用它确认块还在原处，避免用过期坐标写坏正文
+          const v = viewRef.current
+          const doc = v?.state.doc
+          blockEditAnchor.current = { kind: 'table', text: doc ? doc.sliceString(clampPos(payload.from, 0, doc.length), clampPos(payload.to, 0, doc.length)) : '' }
+          setBlockEdit({ kind: 'table', ...payload })
+        },
+        onEditMermaid: (payload: MermaidEditPayload) => {
+          const v = viewRef.current
+          const doc = v?.state.doc
+          blockEditAnchor.current = { kind: 'mermaid', text: doc ? doc.sliceString(clampPos(payload.from, 0, doc.length), clampPos(payload.to, 0, doc.length)) : '' }
+          setBlockEdit({ kind: 'mermaid', ...payload })
+        },
         onTocJump: (line: number) => {
           const v = viewRef.current
           if (!v) return
@@ -404,6 +497,22 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     return true
   }
 
+  /**
+   * Tab 缩进只在编辑器自己拿着键盘时生效：焦点落在表格 / Mermaid / 公式 widget 上时，
+   * 编辑器不该把 Tab 吞掉，交给 widget 和浏览器去走焦点。
+   */
+  const editorOwnsKeyboard = (view: EditorView): boolean => {
+    if (!view.hasFocus) return false
+    const active = document.activeElement as HTMLElement | null
+    if (!active || active === view.contentDOM) return true
+    if (!view.dom.contains(active)) return true
+    return !active.closest?.('[data-block-widget="true"]')
+  }
+
+  const indentFromKeyboard = (view: EditorView): boolean => (editorOwnsKeyboard(view) ? indentMore(view) : false)
+
+  const outdentFromKeyboard = (view: EditorView): boolean => (editorOwnsKeyboard(view) ? indentLess(view) : false)
+
   const buildExtensions = useCallback(
     (_text: string) =>
       [
@@ -427,7 +536,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           ...historyKeymap,
           ...searchKeymap,
           ...closeBracketsKeymap,
-          indentWithTab,
+          // 表格/公式/Mermaid widget 聚焦时不抢 Tab
+          { key: 'Tab', run: indentFromKeyboard, shift: outdentFromKeyboard },
         ]),
         closeBrackets(),
         ghostField,
@@ -708,6 +818,31 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     }
     const hideBar = () => setSelBar(null)
     view.scrollDOM.addEventListener('scroll', hideBar, { passive: true })
+    // 滚动时把视口顶部最近的标题广播出去，大纲据此高亮（100ms 节流）
+    const publishActiveHeading = () => {
+      const scroller = view.scrollDOM
+      const rect = scroller.getBoundingClientRect()
+      if (!rect.height) return
+      const pos = view.posAtCoords({ x: rect.left + 8, y: rect.top + Math.min(24, rect.height / 4) })
+      if (pos == null) return
+      const line = view.state.doc.lineAt(pos).number
+      let current: { line: number; text: string } | null = null
+      for (const h of headingsOfDoc(view.state.doc)) {
+        if (h.line <= line) current = h
+        else break
+      }
+      const next = { line: current?.line ?? 1, text: current?.text ?? '文首' }
+      const prev = lastActiveHeading.current
+      if (prev.line === next.line && prev.text === next.text) return
+      lastActiveHeading.current = next
+      window.dispatchEvent(new CustomEvent('inkspire:active-heading', { detail: next }))
+    }
+    let headingTimer = 0
+    const onScrollForHeading = () => {
+      window.clearTimeout(headingTimer)
+      headingTimer = window.setTimeout(publishActiveHeading, 100)
+    }
+    view.scrollDOM.addEventListener('scroll', onScrollForHeading, { passive: true })
     return () => {
       view.contentDOM.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('pointerup', onPointerUp)
@@ -715,6 +850,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       window.clearTimeout(readingTimer.current)
       window.clearInterval(readingClock)
       view.scrollDOM.removeEventListener('scroll', hideBar)
+      view.scrollDOM.removeEventListener('scroll', onScrollForHeading)
+      window.clearTimeout(headingTimer)
       window.clearTimeout(saveTimer.current)
       const text = view.state.doc.toString()
       latestText.current = text
@@ -752,22 +889,31 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     if (deltaRaf.current) cancelAnimationFrame(deltaRaf.current)
   }, [])
 
+  // 幽灵建议：只有新建建议时才带坐标；后续流式增量只换文本，位置由 StateField 跟着事务映射
   useEffect(() => {
     const view = viewRef.current
     if (!view) return
     const show = suggestion && !suggestion.error && suggestion.mode === 'continue' && suggestion.text.trim()
     if (!show) {
+      ghostIdRef.current = null
       view.dispatch({ effects: ghostEffect.of(null) })
       return
     }
+    const fresh = ghostIdRef.current !== suggestion.id
+    ghostIdRef.current = suggestion.id
+    if (!fresh) {
+      view.dispatch({ effects: ghostEffect.of({ text: suggestion.text }) })
+      return
+    }
     const from = suggestion.range?.from ?? view.state.selection.main.head
+    const to = suggestion.range?.to ?? from
     const bodyStart = view.state.doc.length - parseFrontMatter(view.state.doc.toString()).body.length
     if (from < bodyStart) {
       view.dispatch({ effects: ghostEffect.of(null) })
       return
     }
-    view.dispatch({ effects: ghostEffect.of({ from, text: suggestion.text }) })
-  }, [suggestion?.text, suggestion?.error, suggestion?.mode, suggestion?.range?.from])
+    view.dispatch({ effects: ghostEffect.of({ from, to, text: suggestion.text }) })
+  }, [suggestion?.id, suggestion?.text, suggestion?.error, suggestion?.mode, suggestion?.range?.from])
 
 
 
@@ -991,6 +1137,17 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         }
         return
       }
+      // 空响应不弹只有禁用按钮的建议面板，改成一条提示
+      if (isEmptyResponseError(e)) {
+        setSuggestion(null)
+        if (abortRef.current === controller) {
+          abortRef.current = null
+          vault.setAiBusy(false)
+        }
+        vault.pet('surprised', '这次没收到内容', 2400)
+        vault.flash(EMPTY_RESPONSE_MESSAGE, 'error')
+        return
+      }
       setSuggestion((s) => (s && s.id === runId ? { ...s, streaming: false, error: e?.message ?? String(e) } : s))
       if (abortRef.current === controller) {
         abortRef.current = null
@@ -1109,6 +1266,13 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     } catch (e: any) {
       if (e?.name === 'AbortError') {
         vault.setAiBusy(false)
+        return
+      }
+      if (isEmptyResponseError(e)) {
+        setSuggestion(null)
+        vault.setAiBusy(false)
+        vault.pet('surprised', '这次没收到内容', 2400)
+        vault.flash(EMPTY_RESPONSE_MESSAGE, 'error')
         return
       }
       setSuggestion((s) => (s ? { ...s, streaming: false, error: e?.message ?? String(e) } : s))
@@ -1712,6 +1876,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   useEffect(() => {
     if (!aiMenu) return
     const onKey = (e: KeyboardEvent) => {
+      // 输入法组合中按 Esc（取消候选）不能顺手关掉菜单
+      if (e.isComposing || e.keyCode === 229) return
       if (e.key === 'Escape') {
         e.stopPropagation()
         setAiMenu(false)
@@ -1739,41 +1905,45 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     if (!view || !suggestion) return
     const text = suggestion.text.trim()
     if (!text) return
-    const range = suggestion.range
     const full = view.state.doc.toString()
     const beforeAi = full
     const bodyStart = full.length - parseFrontMatter(full).body.length
-    if (range && (range.from < 0 || range.to < range.from || range.from > full.length || range.to > full.length)) {
-      vault.flash('生成建议后文档已改动，建议的选区失效；请重新生成', 'error')
-      return
+    // 用当前文档重新定位建议：先信 StateField 里随事务映射过的位置；
+    // 原文对不上再到全文找唯一匹配，都找不到就不写原位，退化成"在光标处插入"
+    const ghost = view.state.field(ghostField)
+    const original = suggestion.original ?? ''
+    let target: { from: number; to: number } | null = ghost
+      ? { from: clampPos(ghost.from, 0, full.length), to: clampPos(ghost.to, 0, full.length) }
+      : null
+    if (target && original && full.slice(target.from, target.to) !== original) {
+      const at = full.indexOf(original)
+      if (at >= 0 && full.indexOf(original, at + original.length) < 0) target = { from: at, to: at + original.length }
+      else target = null
     }
-    if ((suggestion.mode === 'rewrite' || suggestion.mode === 'translate') && range) {
-      if (range.to <= bodyStart) {
+    const replace = (from: number, to: number, insert: string) => {
+      view.dispatch({
+        changes: { from, to, insert },
+        selection: { anchor: from + insert.length },
+        // 单独成一步历史：⌘Z 只撤销这次采纳，不会连带撤掉之前的成批改动
+        annotations: [isolateHistory.of('full'), Transaction.userEvent.of('input')],
+        scrollIntoView: true,
+      })
+    }
+    const wantsReplace = (suggestion.mode === 'rewrite' || suggestion.mode === 'translate') && !!suggestion.range
+    if (wantsReplace && target && target.to > target.from) {
+      if (target.to <= bodyStart) {
         vault.flash('建议不能写进 Front Matter，请把光标移到正文再试', 'error')
         return
       }
-      if (suggestion.original && full.slice(range.from, range.to) !== suggestion.original) {
-        const ok = await confirmDialog({
-          title: '选区内容已变化',
-          message: '建议生成后选区内容有改动。仍然写入会用 AI 结果覆盖当前选区，确定继续吗？',
-          confirmText: '仍然覆盖',
-          danger: true,
-        })
-        if (!ok) return
-      }
-    }
-    if (suggestion.mode === 'rewrite' && range) {
-      const from = Math.max(bodyStart, range.from)
-      view.dispatch({ changes: { from, to: range.to, insert: text }, selection: { anchor: from + text.length } })
-    } else if (suggestion.mode === 'translate' && range && range.to > range.from) {
-      const from = Math.max(bodyStart, range.from)
-      view.dispatch({ changes: { from, to: range.to, insert: text }, selection: { anchor: from + text.length } })
+      const from = Math.max(bodyStart, target.from)
+      replace(from, target.to, text)
     } else {
-      // 总结固定追加到末尾；续写/自定义落在光标处，光标在 Front Matter 时退到正文末尾
-      const cursor = range?.from ?? view.state.selection.main.head
-      const at = suggestion.mode === 'summarize' || cursor < bodyStart || cursor > full.length ? view.state.doc.length : cursor
-      const block = suggestion.mode === 'summarize' ? `\n\n${text}\n\n` : `\n\n${text}`
-      view.dispatch({ changes: { from: at, insert: block }, selection: { anchor: at + block.length } })
+      // 总结追加到末尾；续写/自定义落在映射后的落点，落点跑进 Front Matter 就退到正文末尾
+      // 定位失败就落在当前光标，绝不用已经过期的旧坐标
+      const cursor = target?.to ?? view.state.selection.main.head
+      const at = suggestion.mode === 'summarize' || cursor < bodyStart || cursor > full.length ? full.length : cursor
+      if (wantsReplace) vault.flash('原选区内容已变化，建议改为插入到光标处', 'info')
+      replace(at, at, blockInsert(full, at, text, suggestion.mode === 'summarize'))
     }
     recordAiEdit(doc.id, suggestion.title === '全文润色排版' ? 'AI 全文润色排版' : `AI ${MODE_LABEL[suggestion.mode] ?? '写入'}`, beforeAi, view.state.doc.toString())
     setSuggestion(null)
@@ -1828,6 +1998,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     <div
       className="editor-col"
       onKeyDownCapture={(e) => {
+        // 输入法组合中（拼音候选框回车/方向键）不能当成菜单操作，否则会误触发斜杠菜单
+        if ((e.nativeEvent as KeyboardEvent).isComposing || e.keyCode === 229) return
         if (!slash) return
         if (e.key === 'Escape') {
           e.preventDefault()
@@ -1852,6 +2024,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         }
       }}
       onKeyDown={(e) => {
+        // Esc 在输入法组合态是取消候选，不该关掉菜单
+        if ((e.nativeEvent as KeyboardEvent).isComposing || e.keyCode === 229) return
         if (e.key !== 'Escape') return
         if (suggestion) discardSuggestion()
         else if (aiMenu) {
@@ -2036,9 +2210,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           onSave={(markdown) => {
             const v = viewRef.current
             if (!v) return
-            const from = Math.min(blockEdit.from, v.state.doc.length)
-            const to = Math.min(blockEdit.to, v.state.doc.length)
-            v.dispatch({ changes: { from, to, insert: markdown }, selection: { anchor: from + markdown.length } })
+            const anchor = blockEditAnchor.current
+            const found = locateBlockRange(v.state.doc.toString(), blockEdit.from, blockEdit.to, anchor?.text ?? '')
+            if (!found) {
+              vault.flash('文档已变化，请重新打开该块编辑', 'error')
+              return
+            }
+            // 单独成一步历史：撤销只回退这次写回
+            v.dispatch({
+              changes: { from: found.from, to: found.to, insert: markdown },
+              selection: { anchor: found.from + markdown.length },
+              annotations: [isolateHistory.of('full'), Transaction.userEvent.of('input')],
+            })
+            blockEditAnchor.current = null
             v.focus()
             setBlockEdit(null)
             vault.flash('已写回文档', 'success')

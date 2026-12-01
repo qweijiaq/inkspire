@@ -116,11 +116,21 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
       }
     }
     tick()
+    // 轮询改成 selectionchange：选区变化时才读，200ms 节流足够（拖选会连发几十次事件）
+    let throttle = 0
+    const onSelectionChange = () => {
+      if (throttle) return
+      throttle = window.setTimeout(() => {
+        throttle = 0
+        tick()
+      }, 200)
+    }
     window.addEventListener('inkspire:selection', onSelection)
-    const id = window.setInterval(tick, 3000)
+    document.addEventListener('selectionchange', onSelectionChange)
     return () => {
       window.removeEventListener('inkspire:selection', onSelection)
-      window.clearInterval(id)
+      document.removeEventListener('selectionchange', onSelectionChange)
+      window.clearTimeout(throttle)
     }
   }, [doc?.id, getSelection])
 

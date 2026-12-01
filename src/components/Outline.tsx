@@ -9,6 +9,7 @@ import { isTauri } from '../lib/platform'
 interface Props {
   onJump: (line: number) => void
   onOpenDoc: (id: string, line?: number) => void
+  onClose?: () => void
 }
 
 const STATUS_LINE: Record<string, [string, string]> = {
@@ -20,7 +21,7 @@ const STATUS_LINE: Record<string, [string, string]> = {
   sleepy: ['墨墨睡着了', 'Zzz…'],
 }
 
-export function Outline({ onJump, onOpenDoc }: Props) {
+export function Outline({ onJump, onOpenDoc, onClose }: Props) {
   const state = useVault()
   const doc = state.docs.find((d) => d.id === state.activeId)
   const rustBlocks = doc ? state.blocksByPath[doc.path] : undefined
@@ -35,6 +36,8 @@ export function Outline({ onJump, onOpenDoc }: Props) {
   }, [doc?.content, rustBlocks])
   const tags = useMemo(() => (doc ? extractTags(doc.content) : []), [doc?.content])
   const [activeLine, setActiveLine] = useState(0)
+  // 点击跳转后 1.5s 内忽略滚动高亮，避免刚点的项被编辑器派发的滚动事件立刻覆盖
+  const clickGuardRef = useRef(0)
   const [related, setRelated] = useState<ContextSource[] | null>(null)
   const [relatedBusy, setRelatedBusy] = useState(false)
   const [relatedNote, setRelatedNote] = useState('')
@@ -51,6 +54,27 @@ export function Outline({ onJump, onOpenDoc }: Props) {
     setRelatedNote('')
     setRelatedBusy(false)
   }, [doc?.id])
+
+  // 编辑器滚动时派发 inkspire:active-heading（detail: {line, text}），据此移动高亮
+  useEffect(() => {
+    const onActiveHeading = (event: Event) => {
+      const detail = (event as CustomEvent<{ line?: number; text?: string } | undefined>).detail
+      if (!detail || typeof detail.line !== 'number') return
+      if (Date.now() - clickGuardRef.current < 1500) return
+      let next = -1
+      for (let i = 0; i < headings.length; i += 1) {
+        if (headings[i].line <= detail.line) next = i
+        else break
+      }
+      if (next < 0 && detail.text) {
+        next = headings.findIndex((h) => h.text === detail.text)
+      }
+      if (next < 0) return
+      setActiveLine((prev) => (prev === next ? prev : next))
+    }
+    window.addEventListener('inkspire:active-heading', onActiveHeading)
+    return () => window.removeEventListener('inkspire:active-heading', onActiveHeading)
+  }, [headings])
 
   const relatedRequest = useRef(0)
 
@@ -78,7 +102,14 @@ export function Outline({ onJump, onOpenDoc }: Props) {
     <aside className="outline">
       <div className="outline-head">
         <Momo mood="thinking" className="momo-mini" />
-        本篇大纲 · {headings.length}
+        <span className="outline-head-title">
+          本篇大纲 · {headings.length}
+        </span>
+        {onClose && (
+          <button type="button" className="outline-close" onClick={onClose} aria-label="关闭大纲" data-tip="关闭大纲">
+            <Icon name="close" size={13} />
+          </button>
+        )}
       </div>
       <div className="outline-list" ref={listRef}>
         {headings.length === 0 && <div className="empty-hint">{doc ? '还没有标题。写一个 # 标题试试。' : '未打开文档'}</div>}
@@ -87,6 +118,7 @@ export function Outline({ onJump, onOpenDoc }: Props) {
             key={`${h.line}-${i}`}
             className={`outline-item lv${h.level}${activeLine === i ? ' active' : ''}`}
             onClick={() => {
+              clickGuardRef.current = Date.now()
               setActiveLine(i)
               onJump(h.line)
             }}
@@ -109,7 +141,8 @@ export function Outline({ onJump, onOpenDoc }: Props) {
             type="button"
             className="outline-related-item"
             onClick={() => onOpenDoc(item.id, item.line)}
-            title={item.excerpt || item.title}
+            data-tip={item.excerpt || item.title}
+            aria-label={`打开相关笔记：${item.title}`}
           >
             <span>{item.title}</span>
             <small>{Math.round(item.score * 100)}%</small>

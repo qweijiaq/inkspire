@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Momo, PET_LINES } from './Momo'
 import { platform } from '../lib/platform'
+import { idb } from '../lib/db'
 import type { Mood } from '../types'
 import { PetMenu } from './PetMenu'
 import { usePetGame } from '../lib/petGame'
@@ -32,10 +33,21 @@ export function PetWindow() {
   useEffect(() => {
     document.documentElement.classList.add('pet-window')
     resetIdle()
+    // 独立窗口默认是纸张主题，启动时先按主窗保存的设置对齐，之后跟随 inkspire:theme 事件
+    void idb
+      .get<{ theme?: string }>('settings', 'app')
+      .then((saved) => {
+        document.documentElement.dataset.theme = saved?.theme === 'night' ? 'night' : 'paper'
+      })
+      .catch(() => undefined)
+    const off = platform.listen<{ theme: string }>('inkspire:theme', (p) => {
+      document.documentElement.dataset.theme = p.theme === 'night' ? 'night' : 'paper'
+    })
     return () => {
       document.documentElement.classList.remove('pet-window')
       window.clearTimeout(idleTimer.current)
       window.clearTimeout(bubbleTimer.current)
+      void off.then((u) => u?.())
     }
   }, [])
 
@@ -66,6 +78,20 @@ export function PetWindow() {
     return () => offs.forEach((u) => u?.())
   }, [])
 
+  /** 拖动结束后把窗口位置写进 app config，下次启动还回原位 */
+  const saveWindowPos = async () => {
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 160))
+      const { getCurrentWindow } = await import('@tauri-apps/api/window')
+      const win = getCurrentWindow()
+      const [pos, scale] = await Promise.all([win.outerPosition(), win.scaleFactor()])
+      const factor = scale || 1
+      await platform.petSavePos(Math.round(pos.x / factor), Math.round(pos.y / factor))
+    } catch (err) {
+      console.warn('[pet] save position failed', err)
+    }
+  }
+
   const onPointerDown = (e: React.PointerEvent) => {
     if ((e.target as HTMLElement).closest('button')) return
     press.current = { x: e.clientX, y: e.clientY, moved: false }
@@ -80,6 +106,8 @@ export function PetWindow() {
     const up = () => {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
+      if (press.current?.moved) void saveWindowPos()
+      press.current = null
     }
     window.addEventListener('pointermove', move)
     window.addEventListener('pointerup', up)

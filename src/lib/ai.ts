@@ -282,6 +282,8 @@ export async function streamChat(
     return cached
   }
   const text = await streamRaw(settings, messages, onDelta, signal)
+  // Tauri 原生流式通道不经过 readSSE，这里统一兜底空响应
+  if (!text.trim() && !signal?.aborted) throw emptyResponseError()
   if (useCache && text.trim() && !signal?.aborted) writeCache(key, text)
   return text
 }
@@ -414,6 +416,20 @@ function streamError(value: any): string | null {
   return null
 }
 
+/** 模型偶尔会回一个空流：没有任何增量内容却正常结束，界面会弹出空建议 */
+export const EMPTY_RESPONSE_MESSAGE = '模型没有返回内容，请重试或换一个模型'
+
+export function isEmptyResponseError(err: unknown): boolean {
+  const e = err as { name?: string; message?: string } | null
+  return e?.name === 'EmptyResponseError' || e?.message === EMPTY_RESPONSE_MESSAGE
+}
+
+function emptyResponseError(): Error {
+  const err = new Error(EMPTY_RESPONSE_MESSAGE)
+  err.name = 'EmptyResponseError'
+  return err
+}
+
 async function readSSE(
   body: ReadableStream<Uint8Array>,
   pick: (value: any) => string | undefined,
@@ -449,6 +465,8 @@ async function readSSE(
       }
     }
   }
+  // 流正常结束却一个字都没收到：不要让上层拿空串去弹建议面板
+  if (!full.trim()) throw emptyResponseError()
   return full
 }
 

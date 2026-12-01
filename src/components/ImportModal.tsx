@@ -32,11 +32,51 @@ const SCORE_LABEL: Record<string, string> = {
   formulas: '公式',
 }
 
+const DROP_EXT = /\.(md|markdown|txt|html?|docx|pdf|epub|zip)$/i
+const SKIP_DIR = new Set(['node_modules', '.git', '.obsidian', '__MACOSX'])
+
+/** 递归读取拖入的目录：排除隐藏文件/隐藏目录与 node_modules 之类的噪音目录 */
+async function readDirectoryEntries(dir: FileSystemDirectoryEntry): Promise<FileSystemEntry[]> {
+  const reader = dir.createReader()
+  const all: FileSystemEntry[] = []
+  // readEntries 一次只返回一批，需要反复读到空数组为止
+  for (;;) {
+    const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => reader.readEntries(resolve, reject))
+    if (!batch.length) break
+    all.push(...batch)
+    if (all.length > 20000) break
+  }
+  return all
+}
+
+async function walkEntry(entry: FileSystemEntry, out: File[], stats: { skipped: number }): Promise<void> {
+  if (entry.name.startsWith('.') || SKIP_DIR.has(entry.name)) {
+    stats.skipped += 1
+    return
+  }
+  if (entry.isFile) {
+    const file = await new Promise<File | null>((resolve) => (entry as FileSystemFileEntry).file(resolve, () => resolve(null)))
+    if (!file) return
+    if (!DROP_EXT.test(file.name)) {
+      stats.skipped += 1
+      return
+    }
+    out.push(file)
+    return
+  }
+  if (entry.isDirectory) {
+    const children = await readDirectoryEntries(entry as FileSystemDirectoryEntry)
+    for (const child of children) await walkEntry(child, out, stats)
+  }
+}
+
 export function ImportModal({ onClose, initialFiles }: { onClose: () => void; initialFiles?: File[] }) {
   const state = useVault()
   const [jobs, setJobs] = useState<Job[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
   const [dragOver, setDragOver] = useState(false)
+  // 拖拽读取结果/提示：目录里读了几个文件、跳过了多少噪音、浏览器不支持目录时说清楚
+  const [dropNote, setDropNote] = useState('')
   const [folder, setFolder] = useState('导入')
   const [showPreview, setShowPreview] = useState(false)
   const inputRef = useRef<HTMLInputElement | null>(null)
@@ -45,6 +85,8 @@ export function ImportModal({ onClose, initialFiles }: { onClose: () => void; in
   useDialogA11y(modalRef, onClose)
 
   const active = jobs.find((j) => j.id === activeId) ?? null
+  // 目录拖拽依赖 Chromium 的 entry API；不支持时按钮路径照旧，只把文案说清楚
+  const entryApi = typeof DataTransferItem !== 'undefined' && typeof (DataTransferItem.prototype as any).webkitGetAsEntry === 'function'
 
   useEffect(() => {
     if (initialFiles?.length) void addFiles(initialFiles)
@@ -119,6 +161,52 @@ export function ImportModal({ onClose, initialFiles }: { onClose: () => void; in
       }
     }
     if (list.length) vault.flash(`已加入 ${list.length} 个文件${zipErrors.length ? `，${zipErrors.length} 个压缩包失败` : ''}`, zipErrors.length ? 'info' : 'success')
+  }
+
+  /** 真正读取拖入内容：优先用 items + webkitGetAsEntry 递归读取目录，不支持时退回 files */
+  const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    setDragOver(false)
+    const dt = e.dataTransfer
+    const items = dt?.items ? Array.from(dt.items) : []
+    const entries: FileSystemEntry[] = []
+    if (typeof DataTransferItem !== 'undefined' && typeof (DataTransferItem.prototype as any).webkitGetAsEntry === 'function') {
+      for (const item of items) {
+        if (item.kind !== 'file') continue
+        const entry = (item as any).webkitGetAsEntry?.() as FileSystemEntry | null
+        if (entry) entries.push(entry)
+      }
+    }
+    if (!entries.length) {
+      const files = Array.from(dt?.files ?? [])
+      if (files.length) {
+        setDropNote(`当前浏览器不支持拖入文件夹，已按文件读取 ${files.length} 个`)
+        void addFiles(files)
+      } else {
+        setDropNote('当前浏览器不支持拖入文件夹，请用下面「选择文件 / 选择文件夹」按钮')
+      }
+      return
+    }
+    const out: File[] = []
+    const stats = { skipped: 0 }
+    let dirs = 0
+    try {
+      for (const entry of entries) {
+        if (entry.isDirectory) dirs += 1
+        await walkEntry(entry, out, stats)
+      }
+    } catch (err: any) {
+      setDropNote(`读取拖入内容失败：${err?.message ?? err}`)
+      return
+    }
+    const where = dirs ? `${dirs} 个文件夹里的 ` : ''
+    const skipped = stats.skipped ? `，跳过 ${stats.skipped} 个隐藏项或非文档文件` : ''
+    if (!out.length) {
+      setDropNote(`${where}没有找到可导入的文档${skipped}`)
+      return
+    }
+    setDropNote(`已从${where}${out.length} 个文件开始解析${skipped}`)
+    void addFiles(out)
   }
 
   const commit = async () => {
@@ -237,14 +325,11 @@ export function ImportModal({ onClose, initialFiles }: { onClose: () => void; in
               setDragOver(true)
             }}
             onDragLeave={() => setDragOver(false)}
-            onDrop={(e) => {
-              e.preventDefault()
-              setDragOver(false)
-              if (e.dataTransfer.files?.length) void addFiles(e.dataTransfer.files)
-            }}
+            onDrop={(e) => void handleDrop(e)}
           >
             <Momo mood="thinking" className="big" />
-            <div>把文件或文件夹拖到这里，也可以选择（可多选）</div>
+            <div>{entryApi ? '把文件或文件夹拖到这里，也可以选择（可多选）' : '把文件拖到这里（当前浏览器不支持拖入文件夹）'}</div>
+            {dropNote && <div className="dropzone-note">{dropNote}</div>}
             <div style={{ fontSize: 10.5, marginTop: 4 }}>章节识别会按标题层级与内容长度收敛，避免把每个段落切成一章</div>
             <div className="dropzone-actions">
               <button type="button" className="tbtn" onClick={(e) => { e.stopPropagation(); inputRef.current?.click() }}>

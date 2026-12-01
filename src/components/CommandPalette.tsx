@@ -28,15 +28,6 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
   useDialogA11y(dialogRef, onClose)
 
   const commands = useMemo<Command[]>(() => {
-    const docs = state.docs
-    const docCommands: Command[] = docs.slice(0, 30).map((d) => ({
-      label: `打开：${d.title}`,
-      hint: d.path,
-      run: () => {
-        onClose()
-        onOpenDoc(d.id)
-      },
-    }))
     return [
       { label: '新建文档', kbd: '⌘N', run: () => { onClose(); onNewDoc() } },
       { label: '打开今日笔记（Daily Note）', kbd: '⌘⇧D', run: () => { onClose(); void vault.openDailyNote() } },
@@ -124,14 +115,52 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
       { label: '插入表格', hint: '⌘⇧T · 也可输入 /table', run: () => { onClose(); window.dispatchEvent(new Event('inkspire:insert-table')) } },
       { label: '从磁盘刷新（外部修改）', run: () => { onClose(); onReloadFromDisk() } },
       { label: '导出全部数据（JSON 备份）', run: () => { onClose(); void vault.exportBackup() } },
-      ...docCommands,
     ]
-  }, [state.docs, state.settings, onClose, onOpenDoc, onNewDoc, onOpenImport, onOpenSettings, onOpenVersions, onOpenGraph, onOpenHealth, onReloadFromDisk])
+  }, [state.settings, onClose, onNewDoc, onOpenImport, onOpenSettings, onOpenVersions, onOpenGraph, onOpenHealth, onReloadFromDisk])
 
-  const filtered = useMemo(() => {
+  // 全库文档索引：标题 + 正文前 4000 字小写化，按 doc.id 缓存，只为改动过的文档重建
+  const lowerCacheRef = useRef(new Map<string, { content: string; lower: string }>())
+  const docIndex = useMemo(() => {
+    const cache = lowerCacheRef.current
+    const live = new Set<string>()
+    const rows = state.docs.map((d) => {
+      live.add(d.id)
+      const prev = cache.get(d.id)
+      let lower: string
+      if (prev && prev.content === d.content) {
+        lower = prev.lower
+      } else {
+        lower = `${d.title}\n${d.content.slice(0, 4000)}`.toLowerCase()
+        cache.set(d.id, { content: d.content, lower })
+      }
+      return { id: d.id, title: d.title, path: d.path, lower, titleLower: d.title.toLowerCase() }
+    })
+    for (const key of cache.keys()) if (!live.has(key)) cache.delete(key)
+    return rows
+  }, [state.docs])
+
+  const filtered = useMemo<{ items: Command[]; more: number }>(() => {
     const needle = q.trim().toLowerCase()
-    if (!needle) return commands.slice(0, 12)
+    if (!needle) return { items: commands.slice(0, 12), more: 0 }
     const matched = commands.filter((c) => (c.label + (c.hint ?? '')).toLowerCase().includes(needle))
+    // 标题 + 正文片段匹配全部文档，但只构造前 50 条结果对象，其余只计数
+    const docItems: Command[] = []
+    let docTotal = 0
+    for (const row of docIndex) {
+      const at = row.lower.indexOf(needle)
+      if (at < 0) continue
+      docTotal += 1
+      if (docItems.length >= 50) continue
+      const titleHit = row.titleLower.includes(needle)
+      docItems.push({
+        label: `打开：${row.title}`,
+        hint: titleHit ? row.path : `命中正文 · ${row.path}`,
+        run: () => {
+          onClose()
+          onOpenDoc(row.id)
+        },
+      })
+    }
     // ⌘K 同时承担全库检索：命中正文的文档排在命令后面，可直接跳到行
     const hits = vault.search(q, 8).map<Command>((r) => ({
       label: `打开：${r.title}`,
@@ -141,9 +170,12 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
         onOpenDoc(r.docId, r.hits[0]?.line)
       },
     }))
-    const seen = new Set(matched.map((c) => c.label))
-    return [...matched, ...hits.filter((h) => !seen.has(h.label))].slice(0, 14)
-  }, [q, commands, onClose, onOpenDoc])
+    const seen = new Set([...matched, ...docItems].map((c) => c.label))
+    const uniqueHits = hits.filter((h) => !seen.has(h.label))
+    const merged = [...matched, ...docItems, ...uniqueHits]
+    const total = matched.length + docTotal + uniqueHits.length
+    return { items: merged.slice(0, 50), more: Math.max(0, total - Math.min(merged.length, 50)) }
+  }, [q, commands, docIndex, onClose, onOpenDoc])
 
   useEffect(() => setIndex(0), [q])
 
@@ -157,7 +189,7 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
       <div className="palette" ref={dialogRef} role="dialog" aria-modal="true" aria-label="命令面板" onKeyDown={(e) => {
         if (e.key === 'ArrowDown') {
           e.preventDefault()
-          setIndex((i) => Math.min(filtered.length - 1, i + 1))
+          setIndex((i) => Math.min(filtered.items.length - 1, i + 1))
         }
         if (e.key === 'ArrowUp') {
           e.preventDefault()
@@ -165,12 +197,12 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
         }
         if (e.key === 'Enter') {
           e.preventDefault()
-          filtered[index]?.run()
+          filtered.items[index]?.run()
         }
       }}>
         <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="输入命令或文档名…" />
         <div className="palette-list" ref={listRef} role="listbox" aria-label="命令与搜索结果">
-          {filtered.map((c, i) => (
+          {filtered.items.map((c, i) => (
             <div
               key={`${c.label}-${i}`}
               className={`palette-item${i === index ? ' on' : ''}`}
@@ -184,7 +216,8 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
               {!c.kbd && c.hint && <span className="kbd">{c.hint}</span>}
             </div>
           ))}
-          {!filtered.length && <div className="palette-empty">没有匹配的命令</div>}
+          {!filtered.items.length && <div className="palette-empty">没有匹配的命令</div>}
+          {filtered.more > 0 && <div className="palette-more">还有 {filtered.more} 条结果，换个关键词缩小范围</div>}
         </div>
       </div>
     </div>

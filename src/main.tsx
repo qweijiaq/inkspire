@@ -6,6 +6,7 @@ import { isTauri } from './lib/platform'
 import 'katex/dist/katex.min.css'
 import './styles/tokens.css'
 import './styles/app.css'
+import './styles/notices.css'
 
 const isPetWindow = new URLSearchParams(window.location.search).get('pet') === '1'
 

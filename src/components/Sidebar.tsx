@@ -588,7 +588,19 @@ const moveFolderOptions = [
                 }}
                 placeholder="搜索全部文档…"
               />
-              {query && <button aria-label="清除搜索" onClick={() => setQuery('')} style={{ color: 'var(--ink-faint)' }}><Icon name="close" size={13} /></button>}
+              {query && (
+                <button
+                  aria-label="清除搜索"
+                  onClick={() => {
+                    setQuery('')
+                    // 同步全局搜索状态，编辑器里的高亮与文档列表才会一起清掉
+                    vault.setSearchQuery('')
+                  }}
+                  style={{ color: 'var(--ink-faint)' }}
+                >
+                  <Icon name="close" size={13} />
+                </button>
+              )}
             </div>
             <div className="search-mode" role="group" aria-label="搜索模式">
               <button type="button" className={searchMode === 'keyword' ? 'on' : ''} aria-pressed={searchMode === 'keyword'} onClick={() => setSearchMode('keyword')}>

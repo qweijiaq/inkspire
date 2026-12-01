@@ -25,7 +25,8 @@ export default function App() {
   const tip = useGlobalTooltip()
   const editorRef = useRef<EditorHandle>(null)
   const [sidebarOpen, setSidebarOpen] = useState(true)
-  const [outlineOpen, setOutlineOpen] = useState(true)
+  // 窄窗口里大纲是右侧浮层，默认展开会盖住正文；只在宽屏默认打开
+  const [outlineOpen, setOutlineOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 1120))
   const [mobileOpen, setMobileOpen] = useState(false)
   const [jump, setJump] = useState<{ line: number; token: number } | null>(null)
   const [epoch, setEpoch] = useState(0)
@@ -36,6 +37,9 @@ export default function App() {
   const [graphOpen, setGraphOpen] = useState(false)
   const [healthOpen, setHealthOpen] = useState(false)
   const [aiLogOpen, setAiLogOpen] = useState(false)
+  // 快捷键监听只挂一次，用 ref 读最新的弹层开合状态
+  const overlaysRef = useRef({ graphOpen: false, healthOpen: false, aiLogOpen: false })
+  overlaysRef.current = { graphOpen, healthOpen, aiLogOpen }
 
   const doc = state.docs.find((d) => d.id === state.activeId) ?? null
 
@@ -98,10 +102,22 @@ export default function App() {
           void vault.flushSettings()
         } else if (s.importOpen) vault.setModal({ importOpen: false })
         else if (s.versionsOpen) vault.setModal({ versionsOpen: false })
+        else if (overlaysRef.current.aiLogOpen) setAiLogOpen(false)
+        else if (overlaysRef.current.healthOpen) setHealthOpen(false)
+        else if (overlaysRef.current.graphOpen) setGraphOpen(false)
         return
       }
       const s = vault.state
-      if (s.paletteOpen || s.settingsOpen || s.importOpen || s.versionsOpen) return
+      if (
+        s.paletteOpen ||
+        s.settingsOpen ||
+        s.importOpen ||
+        s.versionsOpen ||
+        overlaysRef.current.graphOpen ||
+        overlaysRef.current.healthOpen ||
+        overlaysRef.current.aiLogOpen
+      )
+        return
       if (meta && e.key.toLowerCase() === 'k') {
         e.preventDefault()
         vault.setModal({ paletteOpen: !vault.state.paletteOpen })
@@ -153,6 +169,14 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKey)
   }, [])
 
+  // 让 vault 在重命名/删除/导入备份之前能先把编辑器里的内容落盘
+  useEffect(() => {
+    vault.flushHook = () => Promise.resolve(editorRef.current?.flush() ?? false)
+    return () => {
+      vault.flushHook = null
+    }
+  }, [])
+
   useEffect(() => {
     const flush = () => {
       void editorRef.current?.flush()
@@ -185,9 +209,17 @@ export default function App() {
         try {
           await editorRef.current?.flush()
           await vault.flushSettings()
-        } finally {
-          await win.destroy().catch(() => undefined)
+        } catch (e) {
+          console.warn('[close] flush failed', e)
         }
+        // 还有没落盘的内容（或仍有保存错误）时不要关窗，否则这段文字直接消失
+        const dirty = editorRef.current?.isDirty() ?? false
+        if (dirty || vault.saveErrorCount > 0) {
+          closing = false
+          vault.flash('还有内容没保存成功，窗口先不关闭；处理保存错误后再退出', 'error')
+          return
+        }
+        await win.destroy().catch(() => undefined)
       })
     })
     return () => off?.()
@@ -282,8 +314,8 @@ export default function App() {
       return
     }
     await editorRef.current?.flush()
-    if (vault.state.saveErrorDocId) {
-      vault.flash('当前文档还没保存成功，先处理保存错误再刷新', 'error')
+    if (vault.saveErrorCount > 0) {
+      vault.flash('还有文档没保存成功，先处理保存错误再刷新', 'error')
       return
     }
     try {
@@ -361,7 +393,7 @@ export default function App() {
           pendingHashRef.current = ''
           return
         }
-        if (editorRef.current?.isDirty() || vault.state.savingDocId || vault.state.saveErrorDocId) {
+        if (editorRef.current?.isDirty() || vault.state.savingDocId || vault.saveErrorCount > 0) {
           if (pendingHashRef.current !== sig.hash) {
             pendingHashRef.current = sig.hash
             vault.flash('检测到外部修改；当前还有未保存内容，保存后会再刷新', 'info')
@@ -454,7 +486,7 @@ export default function App() {
         onRetrySave={() => {
           void editorRef.current?.flush().then((saved) => {
             if (saved) vault.flash('已重新保存', 'success')
-            else if (vault.state.saveErrorDocId) vault.flash('仍然无法保存，请检查磁盘权限或当前文档是否被占用', 'error')
+            else if (vault.saveErrorCount > 0) vault.flash('仍然无法保存，请检查磁盘权限或当前文档是否被占用', 'error')
           })
         }}
       />
@@ -514,6 +546,7 @@ export default function App() {
           <Outline
             onJump={(line) => editorRef.current?.scrollToLine(line)}
             onOpenDoc={(id, line) => void openDoc(id, line)}
+            onClose={() => setOutlineOpen(false)}
           />
         )}
       </div>
@@ -529,6 +562,37 @@ export default function App() {
             onClose={() => setAiOpen(false)}
           />
         </aside>
+      )}
+
+      {vault.saveErrorCount > 0 && (
+        <div className="save-banner" role="alert">
+          <Icon name="refresh" size={15} />
+          <div className="save-banner-text">
+            <strong>{vault.saveErrorCount} 篇文档没能写进磁盘，刚才的修改还只在内存里</strong>
+            <span>
+              {Object.entries(state.saveErrors)
+                .slice(0, 2)
+                .map(([id, err]) => `${state.docs.find((d) => d.id === id)?.title ?? '未命名'}：${err.message}`)
+                .join('；')}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="tbtn"
+            onClick={() => {
+              const failed = Object.keys(vault.state.saveErrors)
+                .map((id) => vault.state.docs.find((d) => d.id === id))
+                .filter((d): d is NonNullable<typeof d> => Boolean(d))
+              void editorRef.current?.flush().then(() => {
+                void Promise.all(failed.map((d) => vault.saveContent(d.id, d.content))).then((results) => {
+                  if (results.some(Boolean)) vault.flash('已重新保存', 'success')
+                })
+              })
+            }}
+          >
+            重试
+          </button>
+        </div>
       )}
 
       {state.toast && (

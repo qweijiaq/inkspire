@@ -966,6 +966,31 @@ select {
   width: 22px;
   height: 22px;
 }
+.outline-head-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* 只在窄屏浮层模式出现：此时编辑器工具栏可能被浮层压住，留一个必然可点的关闭入口 */
+.outline-close {
+  display: none;
+  margin-left: auto;
+  flex: none;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid var(--line-soft);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.outline-close:hover {
+  border-color: var(--line);
+  color: var(--ink);
+}
 .outline-list {
   flex: 1;
   padding-bottom: 118px;
@@ -1168,23 +1193,16 @@ select {
   animation: fadeIn 0.15s ease;
 }
 .modal {
-  width: min(560px, 100%);
-  max-height: min(82vh, 760px);
   background: var(--card);
   border: 2.5px solid var(--line);
-  border-radius: 18px;
   box-shadow: var(--shadow);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   animation: popIn 0.18s ease;
 }
-.modal.wide {
-  width: min(860px, 100%);
-}
 .modal-head {
   flex: none;
-  padding: 14px 18px;
   border-bottom: 2.5px solid var(--line);
   display: flex;
   align-items: center;
@@ -1192,8 +1210,6 @@ select {
   background: var(--paper-2);
 }
 .modal-head h3 {
-  font-size: 15px;
-  font-weight: 800;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1205,13 +1221,10 @@ select {
 }
 .modal-head .close {
   margin-left: auto;
-  width: 28px;
-  height: 28px;
   border-radius: 8px;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 15px;
   color: var(--ink-soft);
 }
 .modal-head .close:hover {
@@ -1222,14 +1235,10 @@ select {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 18px;
-  font-size: 13px;
   color: var(--ink);
-  line-height: 1.7;
 }
 .modal-foot {
   flex: none;
-  padding: 12px 18px;
   flex-wrap: wrap;
   border-top: 2px solid var(--line-soft);
   display: flex;
@@ -1468,6 +1477,12 @@ select {
   height: 54px;
   margin: 0 auto 8px;
 }
+/* 拖入目录后的读取结果：读了几篇、跳过多少 */
+.dropzone-note {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink-soft);
+}
 .import-job {
   display: flex;
   align-items: center;
@@ -1583,6 +1598,14 @@ select {
   color: var(--ink-faint);
   font-size: 12px;
 }
+/* 结果超过首屏 50 条时的剩余计数 */
+.palette-more {
+  padding: 9px 12px;
+  border-top: 1px dashed var(--line-soft);
+  text-align: center;
+  font-size: 11px;
+  color: var(--ink-faint);
+}
 
 /* Toast */
 .toast {
@@ -1638,62 +1661,6 @@ select {
   display: none;
 }
 
-@media (max-width: 1120px) {
-  .workspace {
-    grid-template-columns: 276px minmax(0, 1fr) 0;
-  }
-  .outline {
-    display: none;
-  }
-  .workspace.sidebar-collapsed {
-    grid-template-columns: 0 minmax(0, 1fr) 0;
-  }
-}
-@media (max-width: 760px) {
-  .brand {
-    min-width: 0;
-  }
-  .brand-tag,
-  .save-hint {
-    display: none;
-  }
-  .workspace {
-    grid-template-columns: 0 minmax(0, 1fr) 0;
-  }
-  .sidebar {
-    position: fixed;
-    left: 0;
-    top: 58px;
-    bottom: 0;
-    width: 250px;
-    z-index: var(--z-drawer);
-    transform: translateX(-100%);
-    transition: transform 0.2s ease;
-    display: flex;
-  }
-  .workspace.mobile-sidebar-open .sidebar {
-    transform: translateX(0);
-  }
-  .workspace.mobile-sidebar-open .drawer-mask {
-    display: block;
-    position: fixed;
-    inset: 58px 0 0;
-    background: rgba(20, 16, 38, 0.35);
-    z-index: var(--z-mask);
-  }
-  .tools .label {
-    display: none;
-  }
-  .editor-host .cm-scroller {
-    padding: 22px 2px clamp(96px, 28vh, 240px);
-  }
-  .pet {
-    right: 12px;
-    bottom: 40px;
-    transform: scale(0.82);
-    transform-origin: bottom right;
-  }
-}
 
 /* 动效 */
 @keyframes breathe {
@@ -4990,16 +4957,27 @@ input:focus-visible,
     height: 60px;
   }
   .workspace {
-    grid-template-columns: 250px minmax(0, 1fr) 260px;
+    grid-template-columns: 250px minmax(0, 1fr) var(--outline-w);
   }
   .workspace.sidebar-collapsed {
-    grid-template-columns: 0 minmax(0, 1fr) 260px;
+    grid-template-columns: 0 minmax(0, 1fr) var(--outline-w);
   }
   .workspace.outline-collapsed {
     grid-template-columns: 250px minmax(0, 1fr) 0;
   }
   .workspace.sidebar-collapsed.outline-collapsed {
     grid-template-columns: 0 minmax(0, 1fr) 0;
+  }
+  /* 桌宠停在大纲列左侧的页边，避免压住「相关笔记」与字数统计（大纲收起时回到右下角） */
+  .pet {
+    right: calc(var(--outline-w) + 6px);
+    bottom: 54px;
+    transform: scale(0.7);
+    transform-origin: bottom right;
+  }
+  .workspace.outline-collapsed ~ .pet {
+    right: 26px;
+    transform: none;
   }
   .editor-host .cm-content {
     padding-left: 60px;
@@ -5011,7 +4989,7 @@ input:focus-visible,
   }
 }
 
-/* 桌面窄 / 平板：210 侧栏，隐藏大纲，纸张 44px */
+/* 桌面窄 / 平板：210 侧栏 + 大纲改为右侧浮层，纸张 44px */
 @media (min-width: 761px) and (max-width: 1120px) {
   .topbar {
     height: 60px;
@@ -5022,8 +5000,49 @@ input:focus-visible,
   .workspace.sidebar-collapsed {
     grid-template-columns: 0 minmax(0, 1fr) 0;
   }
+  /* 基础样式里的 .workspace.outline-collapsed 优先级更高，这里必须显式覆盖，否则收起大纲会冒出 288px 空列 */
+  .workspace.outline-collapsed {
+    grid-template-columns: 210px minmax(0, 1fr) 0;
+  }
+  /* 窄屏不再隐藏大纲：顶栏按钮打开后作为右侧浮层，可滚动、可关闭 */
   .outline {
-    display: none;
+    display: flex;
+    position: fixed;
+    right: 10px;
+    top: 108px;
+    bottom: 38px;
+    width: var(--outline-w);
+    z-index: var(--z-sticky);
+    background: var(--paper-2);
+    border: 2.5px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  /* 浮层要落在编辑器工具栏下方，否则会盖住「大纲 / AI」这几个开关，打开后就关不掉 */
+  .workspace:has(.doc-tabs) .outline {
+    top: 142px;
+  }
+  .outline-close {
+    display: inline-flex;
+  }
+  /* 窄屏正文几乎贴满整列：桌宠缩进左侧栏底部的空白区，不压正文；侧栏收起时退回右下角 */
+  .pet {
+    left: 14px;
+    right: auto;
+    bottom: 52px;
+    transform: scale(0.72);
+    transform-origin: bottom left;
+    transition: opacity 0.18s ease;
+  }
+  .workspace.sidebar-collapsed ~ .pet {
+    left: auto;
+    right: 12px;
+    transform-origin: bottom right;
+  }
+  .workspace:not(.outline-collapsed) ~ .pet {
+    opacity: 0;
+    pointer-events: none;
   }
   .editor-host .cm-content {
     padding-left: 44px;
@@ -5041,12 +5060,19 @@ input:focus-visible,
     height: 54px;
     padding: 0 8px;
   }
+  .brand {
+    min-width: 0;
+  }
   .brand-tag,
+  .brand-name,
   .save-hint,
   .doc-title .title,
   .tools .label,
   .kbd {
     display: none;
+  }
+  .tools {
+    margin-left: auto;
   }
   .doc-title-wrap {
     flex: 1;
@@ -5057,6 +5083,42 @@ input:focus-visible,
   }
   .workspace.sidebar-collapsed {
     grid-template-columns: 0 minmax(0, 1fr) 0;
+  }
+  .workspace.outline-collapsed {
+    grid-template-columns: 0 minmax(0, 1fr) 0;
+  }
+  /* 手机上也把大纲做成右侧浮层：可滚动，不再因 0 宽列变成「点了没反应」 */
+  .outline {
+    display: flex;
+    position: fixed;
+    right: 10px;
+    top: 102px;
+    bottom: 38px;
+    width: min(var(--outline-w), calc(100vw - 20px));
+    z-index: var(--z-sticky);
+    background: var(--paper-2);
+    border: 2.5px solid var(--line);
+    border-radius: 14px;
+    box-shadow: var(--shadow);
+    overflow: hidden;
+  }
+  .workspace:has(.doc-tabs) .outline {
+    top: 136px;
+  }
+  .outline-close {
+    display: inline-flex;
+  }
+  /* 浮层展开时桌宠让位；收起后缩在右下角，别压正文 */
+  .pet {
+    right: 10px;
+    bottom: 48px;
+    transform: scale(0.7);
+    transform-origin: bottom right;
+    transition: opacity 0.18s ease;
+  }
+  .workspace:not(.outline-collapsed) ~ .pet {
+    opacity: 0;
+    pointer-events: none;
   }
   .sidebar {
     position: fixed;
@@ -5929,6 +5991,12 @@ button svg,
   width: 100%;
   min-width: 620px;
   height: min(62vh, 560px);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+.graph-canvas svg:active {
+  cursor: grabbing;
 }
 .graph-edge {
   stroke: var(--line-soft);
