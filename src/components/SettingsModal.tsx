@@ -908,6 +908,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 title: 'AI',
                 rows: [
                   ['⌘ J', '对当前文档续写（或问墨墨）'],
+                  ['⌘ ⇧ R', '重写选中文字（保原意、去 AI 味）'],
                   ['⌘ ⇧ G', '把选段或全文生成图解'],
                 ],
               },

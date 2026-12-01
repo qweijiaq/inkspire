@@ -88,6 +88,16 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
         run: () => runAi({ mode: 'rewrite' }),
       },
       {
+        label: 'AI：重写选中文字（保原意、去 AI 味）',
+        hint: '意思不变，句子更像人写的，更易读',
+        run: () => runAi({ mode: 'rewrite-human' }),
+      },
+      {
+        label: 'AI：全文重写（保原意、更易读）',
+        hint: '整篇重写，保留事实与结构，去掉模板腔',
+        run: () => runAi({ mode: 'rewrite-human-doc' }),
+      },
+      {
         label: 'AI：全文润色并统一排版',
         hint: '保留事实与结构，输出完整 Markdown 供 diff 确认',
         run: () => runAi({ mode: 'polish-doc' }),

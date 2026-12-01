@@ -14,7 +14,7 @@ export const AI_ACTIONS: AiAction[] = [
   { id: 'write-polish', label: '润色语句', category: '写作', hint: '顺句、去口头禅', prompt: '润色选中文字：修正语病、调整语序、统一术语，保持原意和作者语气。' },
   { id: 'write-casual', label: '改成口语', category: '写作', hint: '像在跟朋友解释', prompt: '把选中内容改写成自然的口语表达，短句为主，保留专业术语但解释清楚。' },
   { id: 'write-formal', label: '改成正式报告', category: '写作', hint: '客观、克制、可引用', prompt: '把选中内容改写成正式报告语气：客观、克制、结构清楚，避免感叹句和口语词。' },
-  { id: 'write-human', label: '降低 AI 味', category: '写作', hint: '去模板腔和排比', prompt: '重写选中内容，去掉模板腔、空泛排比和过度总结，让句子更像具体的人写的。' },
+  { id: 'write-human', label: '降低 AI 味', category: '写作', hint: '保原意重写，去模板腔', prompt: '重写选中内容：意思、事实、数字和例子全部保留，不增不减；句子长短交错，删掉「首先／其次／此外／综上所述／值得注意的是」这类模板过渡，不排比、不喊口号、不用 emoji；一句说一件事，长句拆短；保留标题层级、列表、[[双链]]、#标签、表格和代码围栏；长度与原文接近；只输出重写后的正文，不要解释。' },
   { id: 'write-xhs', label: '写成小红书', category: '写作', hint: '标题 + 短段落 + 清单', prompt: '把选中内容改写成小红书笔记：一个抓人的标题、短段落、适量 emoji、结尾一个具体问题。' },
   { id: 'write-thread', label: '写成推文串', category: '写作', hint: '拆成 5~8 条', prompt: '把选中内容拆成 5~8 条推文串，每条独立可读，用编号标注，最后一条给出结论。' },
   { id: 'write-titles', label: '生成五个标题', category: '写作', hint: '不同角度，不标题党', prompt: '为当前文档生成 5 个标题，分别从问题、结论、方法、反常识、读者收益角度切入，避免标题党。' },

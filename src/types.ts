@@ -240,12 +240,14 @@ export type SidebarTab = 'files' | 'search' | 'tags' | 'links' | 'learn' | 'ai'
 
 export interface AISuggestion {
   id: string
-  mode: 'continue' | 'rewrite' | 'summarize' | 'translate' | 'custom'
+  mode: 'continue' | 'rewrite' | 'rewrite-human' | 'summarize' | 'translate' | 'custom'
   title: string
   text: string
   original?: string
   /** 用于 diff 展示的原文（可能已把图片压成占位符），不用于覆盖校验 */
   displayOriginal?: string
+  /** true 表示这次建议覆盖的是整篇正文，而不是选区 */
+  wholeDoc?: boolean
   streaming: boolean
   error?: string
   range?: { from: number; to: number }

@@ -180,6 +180,10 @@ export default function App() {
         e.preventDefault()
         window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'continue' } }))
       }
+      if (meta && e.shiftKey && e.key.toLowerCase() === 'r') {
+        e.preventDefault()
+        window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'rewrite-human' } }))
+      }
       if (meta && e.shiftKey && e.key.toLowerCase() === 'g') {
         e.preventDefault()
         window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'figure' } }))

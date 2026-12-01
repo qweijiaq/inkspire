@@ -227,6 +227,7 @@ function findRelated(currentId: string, text: string): { docId: string; title: s
 const MODE_LABEL: Record<string, string> = {
   continue: '续写',
   rewrite: '润色',
+  'rewrite-human': '原文重写',
   summarize: '总结',
   translate: '翻译',
   'polish-doc': '全文润色排版',
@@ -237,12 +238,14 @@ const MODE_LABEL: Record<string, string> = {
 const AI_MENU: { icon: IconName; label: string; mode: string; instruction?: string; group: string }[] = [
   { icon: 'edit', label: '接着写（⌘J）', mode: 'continue', group: '写作' },
   { icon: 'wand', label: '润色选区', mode: 'rewrite', group: '写作' },
+  { icon: 'refresh', label: '重写选区（保原意·去 AI 味）', mode: 'rewrite-human', group: '写作' },
   { icon: 'scissors', label: '精简选区', mode: 'rewrite', instruction: '压缩到原文的一半长度，保留全部关键信息', group: '写作' },
   { icon: 'compass', label: '解释选段', mode: 'custom', instruction: '用简洁的中文解释选中的文字，指出可能的歧义或问题。', group: '写作' },
   { icon: 'listCheck', label: '提取待办', mode: 'custom', instruction: '从选中的内容里提取行动项，输出 Markdown 任务列表（- [ ] ）。', group: '写作' },
   { icon: 'pin', label: '总结本文', mode: 'summarize', group: '整篇' },
   { icon: 'globe', label: '翻译', mode: 'translate', group: '整篇' },
   { icon: 'sparkles', label: '全文润色排版', mode: 'polish-doc', group: '整篇' },
+  { icon: 'refresh', label: '全文重写（保原意·更易读）', mode: 'rewrite-human-doc', group: '整篇' },
   { icon: 'sparkles', label: '生成小标题', mode: 'polish-headings', group: '整篇' },
   { icon: 'compass', label: '生成图解', mode: 'figure', group: '图解与配图' },
   { icon: 'book', label: '整篇配图', mode: 'figure-plan', group: '图解与配图' },
@@ -1071,8 +1074,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const readyAi = vault.state.settings.ai
     const sel = view.state.selection.main
     const selection = view.state.sliceDoc(sel.from, sel.to)
-    if (mode === 'rewrite' && !selection.trim()) {
-      vault.flash('先选中要改写的文字', 'error')
+    if ((mode === 'rewrite' || mode === 'rewrite-human') && !selection.trim()) {
+      vault.flash(mode === 'rewrite-human' ? '先选中要重写的文字；整篇重写在 AI 菜单里' : '先选中要改写的文字', 'error')
       return
     }
     if (mode === 'translate' && !selection.trim()) {
@@ -1124,7 +1127,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       mode: mode as AISuggestion['mode'],
       title: MODE_LABEL[mode] ?? '建议',
       text: '',
-      original: mode === 'rewrite' || mode === 'translate' ? selection : undefined,
+      original: mode === 'rewrite' || mode === 'rewrite-human' || mode === 'translate' ? selection : undefined,
       streaming: true,
       range: { from: sel.from, to: sel.to },
       sources,
@@ -1182,7 +1185,10 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   runAIRef.current = runAI
 
   const runDocPolishRef = useRef<() => Promise<void>>(async () => {})
-  const runDocPolish = async () => {
+  const runDocRewriteRef = useRef<() => Promise<void>>(async () => {})
+  // kind：polish = 全文润色排版，rewrite = 全文重写（保原意、去 AI 味）
+  const runDocTransform = async (kind: 'polish' | 'rewrite') => {
+    const docVerb = kind === 'rewrite' ? '重写' : '润色'
     const view = viewRef.current
     if (!view) return
     const ai = settings.ai
@@ -1208,7 +1214,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const fm = parseFrontMatter(full)
     const body = fm.body
     if (!body.trim()) {
-      vault.flash('正文为空，没有可润色的内容', 'info')
+      vault.flash(`正文为空，没有可${docVerb}的内容`, 'info')
       return
     }
     const protectedBody = protectImagesForPolish(body)
@@ -1219,14 +1225,21 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const controller = new AbortController()
     abortRef.current = controller
     vault.setAiBusy(true)
-    vault.pet('thinking', chunks.length > 1 ? `我先通读全文，分 ${chunks.length} 段处理…` : '我先通读一遍，再统一排版…', 0)
+    vault.pet(
+      'thinking',
+      chunks.length > 1
+        ? `我先通读全文，分 ${chunks.length} 段${docVerb}…`
+        : `我先通读一遍，再逐段${docVerb}…`,
+      0,
+    )
     setSuggestion({
       id: String(Date.now()),
-      mode: 'rewrite',
-      title: '全文润色排版',
+      mode: kind === 'rewrite' ? 'rewrite-human' : 'rewrite',
+      title: kind === 'rewrite' ? '全文重写' : '全文润色排版',
       text: '',
       original: body,
       displayOriginal: protectedBody.text,
+      wholeDoc: true,
       streaming: true,
       range: { from: full.length - body.length, to: full.length },
       sources: [{ docId: doc.id, title: doc.title, line: 0, excerpt: '整篇正文' }],
@@ -1239,7 +1252,15 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       }
       for (let i = 0; i < chunks.length; i++) {
         const budget = Math.max(readyAi.contextChars || 6000, Math.min(24_000, chunks[i].length + 800))
-        const messages = buildMessages(chunks.length === 1 ? 'polish-doc' : 'polish-doc-chunk', {
+        const chunkMode =
+          kind === 'rewrite'
+            ? chunks.length === 1
+              ? 'rewrite-human-doc'
+              : 'rewrite-human-doc-chunk'
+            : chunks.length === 1
+              ? 'polish-doc'
+              : 'polish-doc-chunk'
+        const messages = buildMessages(chunkMode, {
           title: doc.title,
           headings: headings.map((h) => h.text),
           selection: chunks[i],
@@ -1285,7 +1306,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           : s,
       )
       vault.setAiBusy(false)
-      vault.pet('happy', '全文排好了，确认 diff 再采纳', 2600)
+      vault.pet('happy', kind === 'rewrite' ? '重写好了，确认 diff 再采纳' : '全文排好了，确认 diff 再采纳', 2600)
     } catch (e: any) {
       if (e?.name === 'AbortError') {
         vault.setAiBusy(false)
@@ -1300,10 +1321,11 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       }
       setSuggestion((s) => (s ? { ...s, streaming: false, error: e?.message ?? String(e) } : s))
       vault.setAiBusy(false)
-      vault.pet('surprised', '排版时出错了', 2400)
+      vault.pet('surprised', kind === 'rewrite' ? '重写时出错了' : '排版时出错了', 2400)
     }
   }
-  runDocPolishRef.current = runDocPolish
+  runDocPolishRef.current = () => runDocTransform('polish')
+  runDocRewriteRef.current = () => runDocTransform('rewrite')
 
   const runFigureRef = useRef<() => Promise<void>>(async () => {})
   const runFigure = async () => {
@@ -1853,6 +1875,10 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         void runDocPolishRef.current()
         return
       }
+      if (detail.mode === 'rewrite-human-doc') {
+        void runDocRewriteRef.current()
+        return
+      }
       if (detail.mode === 'undo-ai') {
         void undoAiRef.current()
         return
@@ -1954,7 +1980,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         scrollIntoView: true,
       })
     }
-    const wantsReplace = (suggestion.mode === 'rewrite' || suggestion.mode === 'translate') && !!suggestion.range
+    const wantsReplace =
+      (suggestion.mode === 'rewrite' || suggestion.mode === 'rewrite-human' || suggestion.mode === 'translate') && !!suggestion.range
     if (wantsReplace && target && target.to > target.from) {
       if (target.to <= bodyStart) {
         vault.flash('建议不能写进 Front Matter，请把光标移到正文再试', 'error')
@@ -1970,7 +1997,13 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       if (wantsReplace) vault.flash('原选区内容已变化，建议改为插入到光标处', 'info')
       replace(at, at, blockInsert(full, at, text, suggestion.mode === 'summarize'))
     }
-    recordAiEdit(doc.id, suggestion.title === '全文润色排版' ? 'AI 全文润色排版' : `AI ${MODE_LABEL[suggestion.mode] ?? '写入'}`, beforeAi, view.state.doc.toString())
+    const writeLabel =
+      suggestion.title === '全文润色排版'
+        ? 'AI 全文润色排版'
+        : suggestion.title === '全文重写'
+          ? 'AI 全文重写'
+          : `AI ${MODE_LABEL[suggestion.mode] ?? '写入'}`
+    recordAiEdit(doc.id, writeLabel, beforeAi, view.state.doc.toString())
     setSuggestion(null)
     saveNow(view.state.doc.toString(), true)
     vault.pet('happy', '采纳啦！✦', 2000)
@@ -2150,7 +2183,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
                   {item.group}
                 </div>
               )}
-              <button type="button" role="menuitem" onClick={() => (item.mode === 'figure' ? runFigure() : item.mode === 'figure-plan' ? runDocumentPlan() : item.mode === 'cover' ? runCover() : item.mode === 'polish-doc' ? void runDocPolish() : item.mode === 'undo-ai' ? void undoAi() : item.mode === 'ai-log' ? window.dispatchEvent(new Event('inkspire:ai-log')) : void runAI(item.mode, item.instruction))}>
+              <button type="button" role="menuitem" onClick={() => (item.mode === 'figure' ? runFigure() : item.mode === 'figure-plan' ? runDocumentPlan() : item.mode === 'cover' ? runCover() : item.mode === 'polish-doc' ? void runDocTransform('polish') : item.mode === 'rewrite-human-doc' ? void runDocTransform('rewrite') : item.mode === 'undo-ai' ? void undoAi() : item.mode === 'ai-log' ? window.dispatchEvent(new Event('inkspire:ai-log')) : void runAI(item.mode, item.instruction))}>
                 <Icon name={item.icon} size={15} />
                 <span>{item.label}</span>
               </button>
@@ -2281,6 +2314,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         <div className="ai-selection-bar" style={{ left: selBar.x, top: selBar.y }} onMouseDown={(e) => e.preventDefault()}>
           <Momo mood="happy" className="momo-mini" />
           <button onClick={() => { setSelBar(null); void runAI('rewrite') }}>润色</button>
+          <button data-tip="意思不变，重写得更易读、去掉 AI 腔" onClick={() => { setSelBar(null); void runAI('rewrite-human') }}>重写</button>
           <button onClick={() => { setSelBar(null); void runAI('rewrite', '压缩到原文一半长度，保留关键信息') }}>精简</button>
           <button onClick={() => { setSelBar(null); void runAI('translate') }}>翻译</button>
           <button onClick={() => { setSelBar(null); void runAI('custom', '用简洁的中文解释这段文字的含义，并指出可能的歧义或问题。') }}>解释</button>
@@ -2311,7 +2345,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           <div className="ai-sheet-head">
             <Momo mood={suggestion.streaming ? 'thinking' : 'happy'} className="momo-mini" />
             <span>墨墨 · {suggestion.title}</span>
-            {(suggestion.displayOriginal ?? suggestion.original) && <span style={{ fontWeight: 600, opacity: 0.7 }}>（将替换选区）</span>}
+            {(suggestion.displayOriginal ?? suggestion.original) && <span style={{ fontWeight: 600, opacity: 0.7 }}>{suggestion.wholeDoc ? '（将替换全文）' : '（将替换选区）'}</span>}
             {suggestion.original && !suggestion.streaming && (
               <span className="ai-diff-stat">
                 <b>+{suggestion.text.length}</b> / <em>-{(suggestion.displayOriginal ?? suggestion.original ?? '').length}</em> 字符

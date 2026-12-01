@@ -105,6 +105,66 @@ ${ctx.selection}
       },
     ]
   }
+  if (mode === 'rewrite-human' || mode === 'rewrite-human-doc' || mode === 'rewrite-human-doc-chunk') {
+    const rules = `- 意思不变：观点、事实、数字、例子、结论一个都不能丢，不加新信息，也不压缩成概括
+- 更像人写的：句子长短交错，允许一处平实的口语；删掉「首先／其次／此外／综上所述／值得注意的是／不仅……而且」这类模板过渡，不排比三连，不喊口号，不用 emoji
+- 更易读：一句说一件事，长句拆成短句，指代写清楚（不要用「这」「它」指不明的东西），保留作者自己的判断和语气，不要改写成中立的说明文
+- 保留 Markdown：标题层级、列表符号、[[双链]]、#标签、链接、表格和代码围栏
+- 图片会以 [[INKSPIRE_IMAGE_n]] 占位，必须原样保留，不要改写、移动或删除占位符
+- 长度与原文接近（0.85~1.15 倍）：句子可以更短，但信息点一个不能少，不要缩成摘要，也不要扩写
+- 只输出重写后的正文，不要解释、不要用「以下是」开头、不要用 \`\`\`markdown 包住内容`
+    if (mode === 'rewrite-human') {
+      return [
+        { role: 'system', content: SYSTEM },
+        {
+          role: 'user',
+          content: `${head}
+
+把下面这段文字重写一遍${instruction ? `，另外：${instruction}` : ''}。要求：
+${rules}
+
+原文：
+<<<
+${ctx.selection}
+>>>`,
+        },
+      ]
+    }
+    if (mode === 'rewrite-human-doc-chunk') {
+      return [
+        { role: 'system', content: SYSTEM },
+        {
+          role: 'user',
+          content: `${head}
+
+这是整篇文章的一部分。请只重写这一段，直接输出重写后的 Markdown：要求：
+${rules}
+- 保留本段已有的标题层级，不要添加文章级一级标题
+
+片段：
+<<<
+${ctx.selection}
+>>>`,
+        },
+      ]
+    }
+    return [
+      { role: 'system', content: SYSTEM },
+      {
+        role: 'user',
+        content: `${head}${relatedBlock}
+
+请把下面整篇文章重写一遍，直接输出完整的 Markdown 正文。要求：
+${rules}
+- 只保留一个一级标题（正文已有就不要再加），二三级标题按内容归并，不要凭空造新章节
+
+正文：
+<<<
+${ctx.selection}
+>>>`,
+      },
+    ]
+  }
   if (mode === 'rewrite') {
     return [
       { role: 'system', content: SYSTEM },
