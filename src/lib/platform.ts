@@ -134,6 +134,11 @@ export const platform = {
     return invoke<VaultSignature>('vault_signature')
   },
 
+  async vaultRead(path: string): Promise<string> {
+    if (!isTauri) return ''
+    return invoke<string>('vault_read', { path })
+  },
+
   async vaultWrite(path: string, content: string): Promise<{ modified: number; size: number }> {
     if (!isTauri) return { modified: Date.now(), size: content.length }
     return invoke('vault_write', { path, content })

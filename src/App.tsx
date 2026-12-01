@@ -10,7 +10,7 @@ import { ImportModal } from './components/ImportModal'
 import { VersionsModal } from './components/VersionsModal'
 import { CommandPalette } from './components/CommandPalette'
 import { Momo } from './components/Momo'
-import { extractWikiLinks } from './lib/md'
+import { extractWikiLinks, parseFrontMatter } from './lib/md'
 import { isTauri, platform } from './lib/platform'
 import { ConfirmHost } from './components/ui/ConfirmHost'
 import { TooltipLayer, useGlobalTooltip } from './components/ui/Tooltip'
@@ -19,6 +19,7 @@ import { AiPanel } from './components/AiPanel'
 import { GraphModal } from './components/GraphModal'
 import { HealthModal } from './components/HealthModal'
 import { AiLogModal } from './components/AiLogModal'
+import { ConflictModal } from './components/ConflictModal'
 
 export default function App() {
   const state = useVault()
@@ -37,6 +38,10 @@ export default function App() {
   const [graphOpen, setGraphOpen] = useState(false)
   const [healthOpen, setHealthOpen] = useState(false)
   const [aiLogOpen, setAiLogOpen] = useState(false)
+  // 外部改动冲突：磁盘上的这篇被别的程序改过，编辑器里又有没保存的改动
+  const [conflict, setConflict] = useState<{ docId: string; title: string; path: string; theirs: string; theirsAt: number } | null>(null)
+  const conflictRef = useRef<typeof conflict>(null)
+  conflictRef.current = conflict
   // 窄屏（≤760px）：顶栏换成「新建 + 更多」，桌宠也要避让正文
   const [narrow, setNarrow] = useState(() => (typeof window === 'undefined' ? false : window.innerWidth <= 760))
   // 首次进入的欢迎条；关掉后记进 localStorage，不再打扰
@@ -191,6 +196,12 @@ export default function App() {
       if (meta && e.key === '/') {
         e.preventDefault()
         void vault.updateSettings({ sourceMode: !vault.state.settings.sourceMode })
+      }
+      // ⌘F 打开自研查找条；⌘⌥F 直接展开替换行。用 code 判断，因为按住 Option 时 e.key 会变成 ƒ
+      if (meta && e.code === 'KeyF' && !e.shiftKey) {
+        e.preventDefault()
+        window.dispatchEvent(new CustomEvent('inkspire:find', { detail: { replace: e.altKey } }))
+        return
       }
       if (meta && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault()
@@ -385,6 +396,13 @@ export default function App() {
     }
   }, [])
 
+  // 欢迎条是提示，不是常驻工具条：露个脸就收起，点「知道了」立刻收
+  useEffect(() => {
+    if (!welcome) return
+    const timer = window.setTimeout(() => dismissWelcome(), 12_000)
+    return () => window.clearTimeout(timer)
+  }, [welcome, dismissWelcome])
+
   const reloadFromDisk = useCallback(async () => {
     if (!isTauri) {
       vault.flash('浏览器预览没有外部磁盘可刷新', 'info')
@@ -470,7 +488,29 @@ export default function App() {
           pendingHashRef.current = ''
           return
         }
-        if (editorRef.current?.isDirty() || vault.state.savingDocId || vault.saveErrorCount > 0) {
+        // 编辑器里还有没落盘的改动：先确认「正在写的这篇」在磁盘上是不是也变了。
+        // 两边都动过就停下来问，别让下一次自动保存把磁盘版本悄悄盖掉。
+        if (editorRef.current?.isDirty() && vault.state.activeId) {
+          const activeDoc = vault.state.docs.find((d) => d.id === vault.state.activeId)
+          if (activeDoc && !conflictRef.current) {
+            const listing = await platform.vaultList().catch(() => null)
+            const file = listing?.files.find((f) => f.path === activeDoc.path)
+            if (file && file.content !== activeDoc.content) {
+              vault.setHoldWrites(true)
+              const next = { docId: activeDoc.id, title: activeDoc.title, path: activeDoc.path, theirs: file.content, theirsAt: file.modified }
+              conflictRef.current = next
+              setConflict(next)
+              pendingHashRef.current = sig.hash
+              return
+            }
+          }
+          if (pendingHashRef.current !== sig.hash) {
+            pendingHashRef.current = sig.hash
+            vault.flash('检测到外部修改；当前还有未保存内容，保存后会再刷新', 'info')
+          }
+          return
+        }
+        if (vault.state.savingDocId || vault.saveErrorCount > 0) {
           if (pendingHashRef.current !== sig.hash) {
             pendingHashRef.current = sig.hash
             vault.flash('检测到外部修改；当前还有未保存内容，保存后会再刷新', 'info')
@@ -506,6 +546,123 @@ export default function App() {
       window.removeEventListener('focus', onFocus)
     }
   }, [state.ready])
+
+  // 写盘时发现磁盘被别处改过：和轮询发现时走同一个冲突弹窗
+  useEffect(() => {
+    vault.onExternalConflict = (info) => {
+      if (conflictRef.current) return
+      const next = { docId: info.docId, title: info.title, path: info.path, theirs: info.theirs, theirsAt: Date.now() }
+      conflictRef.current = next
+      setConflict(next)
+    }
+    return () => {
+      vault.onExternalConflict = null
+    }
+  }, [])
+
+  // ---- 外部改动冲突：三个出口都要保住版本 ----
+  const stampFileStamp = (at: number) => {
+    const d = new Date(at || Date.now())
+    return `${d.getMonth() + 1}-${d.getDate()} ${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`
+  }
+
+  /** 把某个版本另存成同一目录下的一篇新文档；失败返回 null（磁盘没写成功就别继续） */
+  const saveSideVersion = useCallback(async (c: { title: string; path: string }, content: string, label: string, at: number) => {
+    const dir = c.path.split('/').slice(0, -1).join('/')
+    const base = c.title.replace(/\.md$/i, '')
+    const path = `${dir ? `${dir}/` : ''}${base}（${label} ${stampFileStamp(at)}）.md`
+    try {
+      return await vault.importDoc({ path, content, frontMatter: parseFrontMatter(content).fm })
+    } catch (e: any) {
+      vault.flash(`备份版本没能写成新文档：${e?.message ?? e}`, 'error')
+      return null
+    }
+  }, [])
+
+  const closeConflict = useCallback(() => {
+    conflictRef.current = null
+    setConflict(null)
+    pendingHashRef.current = ''
+  }, [])
+
+  const resyncDiskHash = useCallback(async () => {
+    try {
+      diskHashRef.current = (await platform.vaultSignature()).hash
+    } catch {
+      /* 下次轮询会重新对齐 */
+    }
+  }, [])
+
+  /** 保留我的：用编辑器里的内容覆盖磁盘 */
+  const resolveKeepMine = useCallback(async () => {
+    const c = conflictRef.current
+    if (!c) return
+    // 用户已经决定用我的版本覆盖磁盘，先认下磁盘那一版，别再报一次冲突
+    vault.acknowledgeDisk(c.path, c.theirs)
+    vault.setHoldWrites(false)
+    const ok = await editorRef.current?.flush()
+    if (!ok) {
+      vault.setHoldWrites(true)
+      vault.flash('这篇文章没能写进磁盘，磁盘版本还在；先看顶栏的保存错误提示', 'error')
+      return
+    }
+    closeConflict()
+    await resyncDiskHash()
+    vault.flash('已用你的版本覆盖磁盘', 'success')
+  }, [closeConflict, resyncDiskHash])
+
+  /** 用磁盘的：先把编辑器里的版本存成备份，再收下磁盘版本 */
+  const resolveTakeTheirs = useCallback(async () => {
+    const c = conflictRef.current
+    if (!c) return
+    const mine = editorRef.current?.getText() ?? ''
+    if (mine && mine !== c.theirs) {
+      const backup = await saveSideVersion(c, mine, '我的版本', Date.now())
+      if (!backup) return
+    }
+    vault.acknowledgeDisk(c.path, c.theirs)
+    const ok = await vault.saveContent(c.docId, c.theirs, 'restore')
+    if (!ok) {
+      vault.flash('磁盘版本没能读进来，先别关这个窗口', 'error')
+      return
+    }
+    setEpoch((n) => n + 1)
+    closeConflict()
+    vault.setHoldWrites(false)
+    await resyncDiskHash()
+    vault.flash('已换成磁盘上的版本；你刚才的改动存成了同一目录下的备份文档', 'success')
+  }, [closeConflict, resyncDiskHash, saveSideVersion])
+
+  /** 两边都留：本文档继续用你的版本，磁盘版本另存一篇 */
+  const resolveKeepBoth = useCallback(async () => {
+    const c = conflictRef.current
+    if (!c) return
+    vault.acknowledgeDisk(c.path, c.theirs)
+    vault.setHoldWrites(false)
+    const ok = await editorRef.current?.flush()
+    if (!ok) {
+      vault.setHoldWrites(true)
+      vault.flash('这篇文章没能写进磁盘，先别继续操作', 'error')
+      return
+    }
+    const backup = await saveSideVersion(c, c.theirs, '磁盘版', c.theirsAt)
+    if (!backup) {
+      vault.flash('本文档已保存为你的版本，但磁盘版本没能另存；可以从最近删除或版本历史里找回', 'error')
+      closeConflict()
+      await resyncDiskHash()
+      return
+    }
+    closeConflict()
+    await resyncDiskHash()
+    vault.flash(`两边都留了：磁盘版本存成《${backup.title}》`, 'success')
+  }, [closeConflict, resyncDiskHash, saveSideVersion])
+
+  /** 稍后再说：恢复保存，下次检测到外部改动再提醒 */
+  const resolveConflictLater = useCallback(() => {
+    closeConflict()
+    vault.setHoldWrites(false)
+    vault.flash('先放一放：已恢复自动保存。下次检测到外部改动还会提醒你', 'info')
+  }, [closeConflict])
 
   const fontMap = { sans: 'var(--font)', serif: 'var(--serif)', mono: 'var(--mono)' } as const
   const appStyle = {
@@ -773,6 +930,18 @@ export default function App() {
           docTitle={doc.title}
           onRestore={(id) => editorRef.current?.restoreAiEdit(id) ?? false}
           onClose={() => setAiLogOpen(false)}
+        />
+      )}
+      {conflict && (
+        <ConflictModal
+          docTitle={conflict.title}
+          mine={editorRef.current?.getText() ?? ''}
+          theirs={conflict.theirs}
+          theirsAt={conflict.theirsAt}
+          onKeepMine={() => void resolveKeepMine()}
+          onTakeTheirs={() => void resolveTakeTheirs()}
+          onKeepBoth={() => void resolveKeepBoth()}
+          onLater={resolveConflictLater}
         />
       )}
       {state.paletteOpen && (

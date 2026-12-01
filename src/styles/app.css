@@ -29,8 +29,9 @@ select {
   color: inherit;
 }
 ::selection {
-  background: var(--brand-soft);
-  color: var(--brand);
+  /* 选中的字保持原色，只用一层淡底标识范围；染成品牌紫会被误认成超链接 */
+  background: color-mix(in srgb, var(--brand) 20%, transparent);
+  color: inherit;
 }
 ::-webkit-scrollbar {
   width: 9px;
@@ -676,7 +677,8 @@ select {
 }
 .editor-host .cm-selectionBackground,
 .editor-host .cm-content ::selection {
-  background: var(--brand-soft) !important;
+  background: color-mix(in srgb, var(--brand) 20%, transparent) !important;
+  color: inherit;
 }
 .editor-host .cm-activeLine {
   background: color-mix(in srgb, var(--yellow-soft) 55%, transparent);
@@ -695,13 +697,118 @@ select {
   box-shadow: var(--shadow-sm);
   font-size: 12px;
 }
-.editor-host .cm-panels {
-  background: var(--paper-2);
-  border-color: var(--line);
+/* 自研查找条：贴编辑区右上角，不参与滚动，也不用 CodeMirror 的默认面板 */
+.find-bar {
+  position: absolute;
+  top: 10px;
+  right: 16px;
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  min-width: 420px;
+  max-width: min(560px, calc(100% - 32px));
+  background: var(--card);
+  border: 2px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.12);
 }
-.editor-host .cm-searchMatch {
+.find-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.find-row > svg {
+  flex: none;
+  color: var(--ink-soft);
+}
+.find-input {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12.5px;
+  font-family: inherit;
+  color: var(--ink);
+  background: var(--paper-2);
+  border: 2px solid transparent;
+  border-radius: 8px;
+  outline: none;
+}
+.find-input:focus {
+  border-color: var(--brand);
+  background: var(--card);
+}
+.find-input::placeholder {
+  color: var(--ink-soft);
+}
+.find-count {
+  flex: none;
+  min-width: 56px;
+  text-align: right;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink-soft);
+}
+.find-gap {
+  flex: 1;
+}
+.find-toggle,
+.find-icon,
+.find-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 11.5px;
+  font-family: inherit;
+  font-weight: 600;
+  color: var(--ink-soft);
+  background: transparent;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.find-btn {
+  padding: 0 10px;
+  border-color: var(--line);
+  color: var(--ink);
+}
+.find-toggle:hover,
+.find-icon:hover,
+.find-btn:hover {
+  background: var(--paper-2);
+  color: var(--ink);
+}
+.find-toggle.on {
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+.find-icon:disabled,
+.find-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+.find-icon:disabled:hover,
+.find-btn:disabled:hover {
+  background: transparent;
+  color: var(--ink-soft);
+}
+.find-flip {
+  transform: rotate(180deg);
+}
+/* 查找命中：普通命中淡黄，当前命中加粗描边，和选区色区分开 */
+.editor-host .cm-find-match {
   background: var(--yellow-soft);
-  outline: 1px solid var(--yellow);
+  border-radius: 2px;
+}
+.editor-host .cm-find-current {
+  background: var(--yellow);
+  border-radius: 2px;
+  box-shadow: inset 0 0 0 2px color-mix(in srgb, var(--ink) 45%, transparent);
 }
 
 /* 行内渲染 */
@@ -1190,7 +1297,7 @@ select {
   align-items: center;
   justify-content: center;
   padding: 24px;
-  animation: fadeIn 0.15s ease;
+  /* 不靠淡入出现：窗口在后台时 CSS 动画会停在首帧，对话框就变成“看得见代码、看不见界面” */
 }
 .modal {
   background: var(--card);
@@ -1718,10 +1825,10 @@ select {
     opacity: 0;
   }
 }
+/* 只做位移和缩放：即使动画被节流停在首帧，对话框本身仍然完全可见 */
 @keyframes popIn {
   from {
     transform: translateY(8px) scale(0.98);
-    opacity: 0;
   }
 }
 @keyframes toastIn {
@@ -3414,7 +3521,8 @@ input:focus-visible,
   margin-right: 6px;
 }
 .cm-editor ::selection {
-  background: var(--brand-soft);
+  background: color-mix(in srgb, var(--brand) 20%, transparent);
+  color: inherit;
 }
 
 /* 简化 IP：标题不再出现角色，只保留引用/提示/代码 */
@@ -6952,6 +7060,81 @@ button svg,
 }
 .ai-ledger .tbtn {
   margin-top: 8px;
+}
+
+/* 外部改动冲突：磁盘上的这篇被别的程序改过，编辑器里也有没保存的改动 */
+.conflict-modal {
+  width: min(720px, 100%);
+  max-height: min(86vh, 760px);
+}
+.conflict-body {
+  overflow: auto;
+  padding: 14px 18px 16px;
+  background: var(--card);
+  font-size: 12.5px;
+  line-height: 1.7;
+}
+.conflict-lead {
+  margin: 0 0 12px;
+}
+.conflict-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.conflict-col {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1.5px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--paper);
+}
+.conflict-col-k {
+  font-size: 10.5px;
+  color: var(--ink-faint);
+}
+.conflict-col-v {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.conflict-stats {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+.conflict-link {
+  padding: 1px 6px;
+  font-size: 11.5px;
+}
+.conflict-diff {
+  max-height: 320px;
+  overflow: auto;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1.5px solid var(--line-soft);
+  border-radius: 11px;
+  background: var(--paper);
+}
+.conflict-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.65;
+  color: var(--ink-faint);
+}
+.conflict-actions {
+  flex-wrap: wrap;
+}
+@media (max-width: 720px) {
+  .conflict-cols {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* AI 操作日志 */

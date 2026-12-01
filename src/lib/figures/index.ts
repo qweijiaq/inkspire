@@ -1,3 +1,10 @@
+/**
+ * 图解渲染：六种图全部是手写 SVG，同步返回字符串，供行内预览和导出共用。
+ *
+ * 这里刻意不依赖 mermaid / elk / cynefin / katex 等重引擎：
+ * 一旦引入，renderFigureSvg / figureExportSvg 就会被迫异步，行内 widget 和导出链路都要跟着改。
+ * 需要重引擎的 Mermaid 图由编辑器侧独立 `import('mermaid')` 渲染，不经过本模块。
+ */
 export type FigureKind = 'flow' | 'compare' | 'concept-map' | 'timeline' | 'quantity' | 'architecture'
 
 export interface FigureNode {

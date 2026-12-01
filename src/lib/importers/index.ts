@@ -1,4 +1,3 @@
-import JSZip from 'jszip'
 import { extractMainHtml, htmlToMarkdown } from './html'
 import { parseFrontMatter } from '../md'
 import { buildDiagnostics, finalizeChapters, normalizeMarkdown, scoreQuality, splitChapters } from './chapter'
@@ -32,6 +31,7 @@ export async function detectKind(file: File): Promise<ImportKind> {
   if (sig.startsWith('%PDF')) return 'pdf'
   if (head[0] === 0x50 && head[1] === 0x4b) {
     try {
+      const { default: JSZip } = await import('jszip')
       const zip = await JSZip.loadAsync(await file.arrayBuffer())
       if (zip.file('mimetype') || zip.file('META-INF/container.xml')) return 'epub'
       if (zip.file('word/document.xml')) return 'docx'

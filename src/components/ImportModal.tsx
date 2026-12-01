@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react'
-import JSZip from 'jszip'
 import { vault, useVault } from '../store'
 import { Momo } from './Momo'
 import { importFile, toDocuments } from '../lib/importers'
@@ -134,6 +133,7 @@ export function ImportModal({ onClose, initialFiles }: { onClose: () => void; in
         continue
       }
       try {
+        const { default: JSZip } = await import('jszip')
         const zip = await JSZip.loadAsync(file)
         const entries = Object.values(zip.files).filter((entry) => !entry.dir)
         for (const entry of entries) {

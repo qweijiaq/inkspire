@@ -1,8 +1,8 @@
 import { syntaxTree } from '@codemirror/language'
-import katex from 'katex'
 import { Decoration, DecorationSet, EditorView, ViewPlugin, ViewUpdate, WidgetType } from '@codemirror/view'
 import { StateField, type EditorState, type Range, type Transaction } from '@codemirror/state'
 import { FIGURE_LABEL, parseFigureBlock, renderFigureSvg } from '../lib/figures'
+import { renderKatexHtml, whenKatexReady } from '../lib/katexLoader'
 import { assetUrl } from '../lib/assets'
 
 type Deco = Range<Decoration>
@@ -971,11 +971,24 @@ class BlockMathWidget extends WidgetType {
   toDOM() {
     const wrap = document.createElement('div')
     wrap.className = 'cm-md-math-block'
-    try {
-      wrap.innerHTML = katex.renderToString(this.expr, { displayMode: true, throwOnError: false, output: 'html' })
-    } catch {
-      wrap.textContent = this.expr
+    // KaTeX 尚未加载时先显示源码，加载完成后在同一个节点上重绘
+    const paint = () => {
+      try {
+        const html = renderKatexHtml(this.expr, true)
+        if (html === null) {
+          wrap.textContent = this.expr
+          return false
+        }
+        wrap.innerHTML = html
+        return true
+      } catch {
+        wrap.textContent = this.expr
+        return true
+      }
     }
+    if (!paint()) whenKatexReady(() => {
+      if (wrap.isConnected && paint()) EditorView.findFromDOM(wrap)?.requestMeasure()
+    })
     // 公式块可聚焦：Tab 能停在这里，Esc 回正文，避免编辑器把 Tab 全部吞掉
     focusableBlock(wrap, 'figure', '公式预览：按 Esc 返回正文')
     return wrap
@@ -1245,11 +1258,23 @@ class MathWidget extends WidgetType {
   toDOM() {
     const span = document.createElement('span')
     span.className = 'cm-md-math'
-    try {
-      span.innerHTML = katex.renderToString(this.expr, { throwOnError: false, displayMode: false })
-    } catch {
-      span.textContent = `$${this.expr}$`
+    const paint = () => {
+      try {
+        const html = renderKatexHtml(this.expr, false)
+        if (html === null) {
+          span.textContent = `$${this.expr}$`
+          return false
+        }
+        span.innerHTML = html
+        return true
+      } catch {
+        span.textContent = `$${this.expr}$`
+        return true
+      }
     }
+    if (!paint()) whenKatexReady(() => {
+      if (span.isConnected && paint()) EditorView.findFromDOM(span)?.requestMeasure()
+    })
     return span
   }
   ignoreEvent() {

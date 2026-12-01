@@ -1,5 +1,4 @@
 import MarkdownIt from 'markdown-it'
-import JSZip from 'jszip'
 import type { Document } from '../types'
 import { parseFrontMatter } from './md'
 import { figureExportSvg, parseFigureBlock, renderFigureSvg, svgToPngBlob } from './figures'
@@ -163,6 +162,8 @@ export function markdownBlob(doc: Document): { blob: Blob; name: string } {
 
 export async function epubBlob(doc: Document): Promise<{ blob: Blob; name: string }> {
   const chapters = splitChapters(bodyOf(doc), doc.title)
+  // JSZip 只在真正导出 EPUB/DOCX 时才用，动态加载避免压进首屏
+  const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
   zip.file('mimetype', 'application/epub+zip', { compression: 'STORE' })
   zip.file(
@@ -377,6 +378,7 @@ export async function docxBlob(doc: Document): Promise<{ blob: Blob; name: strin
   const rels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>`
   const docRels = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>${imageRels.join('')}</Relationships>`
 
+  const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
   zip.file('[Content_Types].xml', contentTypes)
   zip.file('_rels/.rels', rels)

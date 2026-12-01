@@ -7,7 +7,23 @@ import usageRaw from '../../docs/initial/项目使用.md?raw'
 import markdownRaw from '../../docs/initial/Markdown 支持.md?raw'
 import { cleanHeadingLinks, countWords, deriveTitle, makePreview, parseFrontMatter, serializeFrontMatter } from './md'
 import { assetUrl, dataUrlToBlob } from './assets'
+
 import { qiniuReady, uploadBlobToQiniu } from './qiniu'
+
+/**
+ * 我们相信磁盘上这份文件现在是什么内容。
+ * 自己写盘、从磁盘读回都会更新它；写盘前先拿它对一遍，
+ * 才能发现「别处也改了这份文件」，而不是拿内存里的版本直接盖掉。
+ */
+const lastDisk = new Map<string, string>()
+const asLf = (s: string) => s.replace(/\r\n/g, '\n')
+
+const writeDisk = async (path: string, content: string): Promise<{ modified: number; size: number }> => {
+  const res = await platform.vaultWrite(path, content)
+  lastDisk.set(path, content)
+  return res
+}
+
 import type {
   AISettings,
   AppSettings,
@@ -119,6 +135,8 @@ export interface VaultState {
   savedAt: number
   savedAtByDoc: Record<string, number>
   aiBusy: boolean
+  /** 检测到外部改动的冲突还没处理完时暂停自动保存，别让一次沉默的自动保存盖掉磁盘版本 */
+  holdWrites: boolean
   paletteOpen: boolean
   settingsOpen: boolean
   /** 打开设置时落到哪个分区（AI、数据、关于…），由触发方决定 */
@@ -311,6 +329,7 @@ export class Vault {
     savedAt: 0,
     savedAtByDoc: {},
     aiBusy: false,
+    holdWrites: false,
     paletteOpen: false,
     settingsOpen: false,
     settingsSection: 'appearance',
@@ -619,7 +638,7 @@ export class Vault {
     const seeded = await readSeedFlag()
     if (!files.length) {
       list = seeded ? [] : seedDocuments().map((d) => ({ ...d, id: d.path }))
-      for (const d of list) await platform.vaultWrite(d.path, d.content)
+      for (const d of list) await writeDisk(d.path, d.content)
     } else {
       list = files.map((f) => docFromFile(f, metaMap.get(f.path)))
       list = await this.migrateLegacyDocs(list)
@@ -632,7 +651,7 @@ export class Vault {
         d.wordCount = countWords(cleaned)
         d.preview = makePreview(cleaned)
         try {
-          await platform.vaultWrite(d.path, cleaned)
+          await writeDisk(d.path, cleaned)
         } catch (e) {
           console.warn('[init] clean imported headings failed', d.path, e)
         }
@@ -1262,7 +1281,7 @@ export class Vault {
       favorite: false,
       versions: [],
     }
-    if (isTauri) await platform.vaultWrite(path, content)
+    if (isTauri) await writeDisk(path, content)
     else await idb.put('docs', doc)
     this.persistMeta(doc)
     const order = { ...this.state.treeOrder, [doc.path]: this.nextTreeOrder('top') }
@@ -1296,7 +1315,7 @@ export class Vault {
       versions: [],
       importMeta: doc.importMeta,
     }
-    if (isTauri) await platform.vaultWrite(path, doc.content)
+    if (isTauri) await writeDisk(path, doc.content)
     else await idb.put('docs', full)
     this.persistMeta(full)
     const order = { ...this.state.treeOrder, [full.path]: treeOrder ?? this.nextTreeOrder('bottom') }
@@ -1334,7 +1353,18 @@ export class Vault {
     this.set({ savingDocId: id })
     try {
       if (isTauri) {
-        const res = await platform.vaultWrite(doc.path, content)
+        // 写盘前先确认磁盘上还是我们上次写的那版。别处（别的编辑器 / Git / iCloud）
+        // 已经改过就先停手，否则这一次自动保存会把对方的改动直接盖掉。
+        const expected = lastDisk.get(doc.path)
+        if (expected !== undefined) {
+          const onDisk = await platform.vaultRead(doc.path).catch(() => null)
+          if (onDisk !== null && asLf(onDisk) !== asLf(expected) && asLf(onDisk) !== asLf(content)) {
+            this.set({ savingDocId: null, holdWrites: true })
+            this.onExternalConflict?.({ docId: id, title: doc.title, path: doc.path, theirs: onDisk })
+            return false
+          }
+        }
+        const res = await writeDisk(doc.path, content)
         updatedAt = res.modified || now
       }
     } catch (e: any) {
@@ -1377,7 +1407,7 @@ export class Vault {
   }
 
   /** 桌面端：重新扫描磁盘，合并外部修改（iCloud / Git / 其它编辑器） */
-  async refreshFromDisk(): Promise<{ changed: number; added: number; removed: number; activeChanged: boolean; skipped: number }> {
+  async refreshFromDisk(keepId?: string): Promise<{ changed: number; added: number; removed: number; activeChanged: boolean; skipped: number }> {
     if (!isTauri) return { changed: 0, added: 0, removed: 0, activeChanged: false, skipped: 0 }
     const [listing, metas, dirs] = await Promise.all([
       platform.vaultList(),
@@ -1388,6 +1418,8 @@ export class Vault {
     // 读不出来的文件（超大 / 权限 / 编码问题）不能当成"磁盘上被删了"，
     // 否则内存里的正文、版本快照和收藏会被一次性清空。
     const unreadable = new Set(listing.skipped.map((s) => s.path))
+    // 记下磁盘上此刻的版本：下一次写盘前用它判断「是不是被人改过」。
+    for (const file of files) if (!unreadable.has(file.path)) lastDisk.set(file.path, file.content)
     const metaMap = new Map((metas ?? []).map((m) => [m.path, m]))
     const prev = new Map(this.state.docs.map((d) => [d.path, d]))
     const nextPaths = new Set(files.map((f) => f.path))
@@ -1396,6 +1428,8 @@ export class Vault {
     const next: Document[] = files.map((file) => {
       const old = prev.get(file.path)
       if (old && old.content === file.content) return old
+      // 有文档正在等用户决定「留谁的」，先别用磁盘版本覆盖它
+      if (old && old.id === keepId) return old
       const fresh = docFromFile(file, metaMap.get(file.path))
       if (!old) {
         added += 1
@@ -1560,7 +1594,7 @@ export class Vault {
         return
       }
       try {
-        await platform.vaultWrite(path, content)
+        await writeDisk(path, content)
       } catch (e: any) {
         // 正文写回失败就把文件挪回去，避免新旧两份文件名各留一半
         await platform.vaultRename(path, doc.path).catch(() => undefined)
@@ -1765,7 +1799,7 @@ export class Vault {
         versions: [],
         favorite: false,
       }
-      if (isTauri) await platform.vaultWrite(doc.path, doc.content)
+      if (isTauri) await writeDisk(doc.path, doc.content)
       else await idb.put('docs', doc)
       this.persistMeta(doc)
       fresh.push(doc)
@@ -1793,7 +1827,7 @@ export class Vault {
     }
     if (isTauri) {
       try {
-        await platform.vaultWrite(doc.path, v.content)
+        await writeDisk(doc.path, v.content)
       } catch (e: any) {
         this.flash(`回滚失败：${e?.message ?? e}`, 'error')
         return
@@ -1825,6 +1859,19 @@ export class Vault {
   /** 打开设置并直接落到指定分区：AI 未配置等提示必须把用户送到能改的那一页 */
   openSettings(section: string) {
     this.set({ settingsOpen: true, settingsSection: section })
+  }
+
+  /** 外部改动等待用户处理期间暂停写盘，避免自动保存把磁盘版本悄悄盖掉 */
+  setHoldWrites(v: boolean) {
+    this.set({ holdWrites: v })
+  }
+
+  /** 写盘前发现磁盘被别处改过时回调给 App，由它弹出冲突处理 */
+  onExternalConflict: ((info: { docId: string; title: string; path: string; theirs: string }) => void) | null = null
+
+  /** 用户已经看过磁盘上的新版本，接下来按他选的方式来写盘（不再重复报冲突） */
+  acknowledgeDisk(path: string, content: string) {
+    lastDisk.set(path, content)
   }
 
   setAiBusy(v: boolean) {
@@ -2073,7 +2120,7 @@ export class Vault {
     if (isTauri) {
       // 桌面端必须写回磁盘，否则重启后磁盘会覆盖 IndexedDB，恢复内容直接消失
       for (const d of docs) {
-        await platform.vaultWrite(d.path, d.content)
+        await writeDisk(d.path, d.content)
         await idb.put('meta', { path: d.path, favorite: d.favorite, versions: d.versions, createdAt: d.createdAt })
       }
       const keep = new Set(docs.map((d) => d.path))

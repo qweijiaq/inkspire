@@ -1,0 +1,21 @@
+import{J as F,r as H,u as O,M as U,v as _,w as z,x as R}from"./main-2KLv5MIG.js";import"./app-sicbxiW4.js";function m(e,n){return Array.from(e.getElementsByTagName("*")).filter(c=>c.localName?.toLowerCase()===n)}function M(e){return new DOMParser().parseFromString(e,"application/xml")}function y(e){const n=e.lastIndexOf("/");return n===-1?"":e.slice(0,n)}function b(e,n){const r=decodeURIComponent(n.split("#")[0]);if(/^[a-z]+:/i.test(r))return r;const c=`${e?`${e}/`:""}${r}`.split("/"),g=[];for(const f of c)!f||f==="."||(f===".."?g.pop():g.push(f));return g.join("/")}function q(e){const n=e.split(".").pop()?.toLowerCase()??"";return{jpg:"image/jpeg",jpeg:"image/jpeg",png:"image/png",gif:"image/gif",svg:"image/svg+xml",webp:"image/webp"}[n]??"application/octet-stream"}async function V(e){const n=await F.loadAsync(e),r=[],c=n.file("META-INF/container.xml");if(!c)throw new Error("不是有效的 EPUB：缺少 META-INF/container.xml");const g=M(await c.async("string")),f=m(g,"rootfile")[0]?.getAttribute("full-path");if(!f)throw new Error("不是有效的 EPUB：缺少 rootfile");const T=await n.file(f)?.async("string");if(!T)throw new Error("EPUB 结构损坏：找不到 OPF 文件");const x=M(T),S=y(f),C=m(x,"title")[0]?.textContent?.trim()||"未命名书籍",w=new Map;for(const t of m(x,"item")){const i=t.getAttribute("id"),s=t.getAttribute("href");!i||!s||w.set(i,{href:b(S,s),mediaType:t.getAttribute("media-type")??"",properties:t.getAttribute("properties")??""})}const B=m(x,"itemref").map(t=>w.get(t.getAttribute("idref")??"")).filter(t=>!!t),u=new Map,A=[...w.values()].find(t=>/nav/.test(t.properties));if(A){const t=await n.file(A.href)?.async("string");t&&new DOMParser().parseFromString(t,"text/html").querySelectorAll("nav a[href], a[href]").forEach(s=>{const l=s.getAttribute("href");if(!l)return;const o=b(y(A.href),l),a=s.textContent?.replace(/\s+/g," ").trim();a&&!u.has(o)&&u.set(o,a)})}if(!u.size){const t=[...w.values()].find(i=>i.mediaType.includes("dtbncx"));if(t){const i=await n.file(t.href)?.async("string");if(i){const s=M(i);for(const l of m(s,"navpoint")){const o=m(l,"text")[0]?.textContent?.trim(),a=m(l,"content")[0]?.getAttribute("src");o&&a&&u.set(b(y(t.href),a),o)}}}}const P=[],D=new Map;let I=24;const N=async(t,i)=>{const s=new Map;for(const l of R(t)){const o=b(i,l),a=D.get(o);if(a){s.set(l,a);continue}if(I<=0)continue;const $=n.file(o);if(!$){r.push({code:"IMAGE_DEAD_LINK",severity:"low",message:`图片丢失：${o}`});continue}const h=await $.async("uint8array");if(h.byteLength>6e5)continue;const d=`data:${q(o)};base64,${X(h)}`;D.set(o,d),s.set(l,d),P.push({name:o.split("/").pop()??"image",dataUrl:d}),I--}return s},v=[];let k=0;for(const t of B){if(!/xhtml|html/.test(t.mediaType)&&!/\.x?html?$/i.test(t.href))continue;const i=await n.file(t.href)?.async("string");if(!i)continue;const s=new DOMParser().parseFromString(i,"text/html");s.querySelectorAll("script,style,noscript").forEach(d=>d.remove());const l=await N(s.body?.innerHTML??"",y(t.href));let o=H(s.body?.innerHTML??"",l);if(o.replace(/\s/g,"").length<40)continue;o=K(o);const a=O(o)[0],h=(u.get(t.href)||a?.text||`第 ${++k} 节`).replace(/\s+/g," ").trim();a&&a.level<=2&&L(a.text)===L(h)&&(o=o.split(`
+`).slice(a.line+1).join(`
+`).trim()),v.push({title:h,body:o})}if(!v.length)throw new Error("EPUB 中没有可解析的正文");const p=[];for(const t of v){const i=p[p.length-1];i&&G(i.body)<U?i.body=`${i.body}
+
+${t.body}`:p.push({...t})}const j=`# ${C}
+
+${p.map(t=>`## ${t.title}
+
+${t.body}`).join(`
+
+`)}
+`;let E=p.map(t=>({title:t.title,level:2,markdown:J(t.body,t.title)}));return E.length>60&&(E=_(j),r.push({code:"CHAPTER_REBALANCED",severity:"low",message:`原始章节过多（${p.length}），已按内容长度重新合并`})),{importer:"epub",tier:"A",title:C,markdown:z(j),chapters:E,assets:P,diagnostics:r,originalText:p.map(t=>`${t.title}
+${t.body}`).join(`
+`)}}function J(e,n){const r=e.trim();return/^#\s+/.test(r)?r:`# ${n}
+
+${r}`}function L(e){return e.replace(/[\s·•:：.\-—_]/g,"").toLowerCase()}function G(e){return e.replace(/```[\s\S]*?```/g," ").replace(/[#>*_`~\-|\s]/g,"").length}function K(e){return e.split(`
+`).filter(c=>!/^\s*[-—–]?\s*\d{1,4}\s*[-—–]?\s*$/.test(c)).join(`
+`).replace(/\n{3,}/g,`
+
+`)}function X(e){let n="";for(let c=0;c<e.length;c+=32768)n+=String.fromCharCode(...e.subarray(c,c+32768));return btoa(n)}export{V as parseEpub,b as resolvePath};
+//# sourceMappingURL=epub-D6xAVWuR.js.map

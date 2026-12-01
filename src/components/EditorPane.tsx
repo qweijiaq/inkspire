@@ -7,7 +7,7 @@ import { markdown, markdownKeymap } from '@codemirror/lang-markdown'
 import { HighlightStyle, syntaxHighlighting } from '@codemirror/language'
 import { tags } from '@lezer/highlight'
 import { languages } from '@codemirror/language-data'
-import { search, searchKeymap } from '@codemirror/search'
+import FindBar from './FindBar'
 import { autocompletion, closeBrackets, closeBracketsKeymap, type CompletionContext } from '@codemirror/autocomplete'
 import { livePreview, scanDocHeadings, type MermaidEditPayload, type TableEditPayload } from '../editor/livePreview'
 import { BlockEditor, type BlockEditState } from './BlockEditor'
@@ -32,6 +32,7 @@ import { DiffView } from './ui/DiffView'
 import { clearFigurePlan, loadFigurePlan, saveFigurePlan } from '../lib/figurePlanStore'
 import { coverBudget, recordCover } from '../lib/coverUsage'
 import { extractHeadings, parseFrontMatter, formatTime } from '../lib/md'
+import { blockInsert, clampPos, locateBlockRange, protectImagesForPolish, restoreImagesAfterPolish, splitBodyForPolish } from '../lib/aiPolish'
 import type { AISuggestion, Document, Mood, SourceRef } from '../types'
 import { FIGURE_LABEL, FIGURE_PLAN_PROMPT, FIGURE_PROMPT, figureExportSvg, figureMarkdown, parseFigurePlan, parseFigureResponse, renderFigureSvg, svgToPngBlob, validateFigure, type FigureIssue, type FigureSpec } from '../lib/figures'
 import { Checkbox } from './ui/Checkbox'
@@ -66,29 +67,6 @@ interface GhostState {
   decos: DecorationSet
 }
 
-function clampPos(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(value, max))
-}
-
-/**
- * 块编辑器写回前重新定位：from/to 是打开编辑器时的快照，文档改过就不能直接拿来写。
- * 原位文本仍然一致就用原位；否则按原文在文档里重新查找（多处时取离原位最近的）。
- */
-function locateBlockRange(full: string, from: number, to: number, original: string): { from: number; to: number } | null {
-  const start = clampPos(from, 0, full.length)
-  const end = clampPos(to, start, full.length)
-  if (!original) return { from: start, to: end }
-  if (full.slice(start, end) === original) return { from: start, to: end }
-  let best = -1
-  let at = full.indexOf(original)
-  while (at >= 0) {
-    if (best < 0 || Math.abs(at - start) < Math.abs(best - start)) best = at
-    at = full.indexOf(original, at + original.length)
-  }
-  if (best < 0) return null
-  return { from: best, to: best + original.length }
-}
-
 /** 大纲高亮用：标题列表按 doc 对象缓存，滚动时不重复扫全文 */
 const headingCache = new WeakMap<object, { line: number; text: string }[]>()
 
@@ -99,13 +77,6 @@ function headingsOfDoc(doc: EditorState['doc']): { line: number; text: string }[
   const list = scanDocHeadings(doc).map((h) => ({ line: h.line, text: h.text }))
   headingCache.set(key, list)
   return list
-}
-
-/** 在指定位置插入整段文字：按上文补齐空行，避免和上一行粘成一段 */
-function blockInsert(full: string, at: number, text: string, trailing: boolean): string {
-  const before = full.slice(Math.max(0, at - 2), at)
-  const prefix = at === 0 || before.endsWith('\n\n') ? '' : before.endsWith('\n') ? '\n' : '\n\n'
-  return prefix + text + (trailing ? '\n\n' : '')
 }
 
 const ghostEffect = StateEffect.define<GhostSpec | null>()
@@ -179,6 +150,8 @@ export interface EditorHandle {
   flush: () => Promise<boolean>
   /** 是否有尚未落盘的编辑 */
   isDirty: () => boolean
+  /** 编辑器里的正文（含还没落盘的编辑），冲突弹窗用它对比磁盘版本 */
+  getText: () => string
   /** 回放到某条 AI 写入之前 */
   restoreAiEdit: (id: string) => Promise<boolean>
 }
@@ -284,47 +257,6 @@ const SLASH_ITEMS: SlashItem[] = [
   { icon: 'book', label: '打开今日笔记', hint: '/daily', keys: 'daily 今日 日记 笔记', action: 'daily' },
 ]
 
-/** 润色时把图片换成短占位符，避免 base64/data URI 被模型截断或改写。 */
-function protectImagesForPolish(body: string): { text: string; images: { token: string; markdown: string }[] } {
-  const images: { token: string; markdown: string }[] = []
-  const text = body.replace(/!\[[^\]]*\]\([^)\n]+\)/g, (markdown) => {
-    const token = `[[INKSPIRE_IMAGE_${images.length + 1}]]`
-    images.push({ token, markdown })
-    return token
-  })
-  return { text, images }
-}
-
-function restoreImagesAfterPolish(text: string, images: { token: string; markdown: string }[]): string {
-  let out = text
-  for (const image of images) out = out.split(image.token).join(image.markdown)
-  return out
-}
-
-/** 长文在内部按段落切片润色；不限制用户输入，也不要求用户手动分章 */
-function splitBodyForPolish(body: string, maxChars = 6000): string[] {
-  const lines = body.split('\n')
-  const chunks: string[] = []
-  let buf: string[] = []
-  let len = 0
-  let inFence = false
-  const flush = () => {
-    const text = buf.join('\n').trim()
-    if (text) chunks.push(text)
-    buf = []
-    len = 0
-  }
-  for (const line of lines) {
-    const isFence = /^\s*(```|~~~)/.test(line)
-    if (isFence) inFence = !inFence
-    buf.push(line)
-    len += line.length + 1
-    if (len >= maxChars && !inFence && (!line.trim() || len >= maxChars * 1.5)) flush()
-  }
-  flush()
-  return chunks.length ? chunks : [body]
-}
-
 const TABLE_MARKDOWN = '| 列一 | 列二 |\n| --- | --- |\n|  |  |'
 
 /** 在光标处插入表格；光标在 Front Matter 时落到正文开头 */
@@ -367,6 +299,36 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   const { settings } = state
   const hostRef = useRef<HTMLDivElement | null>(null)
   const viewRef = useRef<EditorView | null>(null)
+  const [viewInstance, setViewInstance] = useState<EditorView | null>(null)
+  // 自研查找条：openFindRef 让 CodeMirror 的键位能改 React 状态
+  const [findOpen, setFindOpen] = useState(false)
+  const [findReplace, setFindReplace] = useState(false)
+  const findOpenRef = useRef(false)
+  const [docVersion, setDocVersion] = useState(0)
+  const [findFocusToken, setFindFocusToken] = useState(0)
+  const openFindRef = useRef<(withReplace: boolean) => void>(() => {})
+  openFindRef.current = (withReplace: boolean) => {
+    setFindReplace(withReplace)
+    setFindOpen(true)
+    setFindFocusToken((v) => v + 1)
+  }
+  useEffect(() => {
+    findOpenRef.current = findOpen
+  }, [findOpen])
+  // 全局 ⌘F / ⌘⌥F 由 App 统一接（code=KeyF），这里只负责打开自己的查找条
+  useEffect(() => {
+    const onFind = (event: Event) => {
+      const detail = (event as CustomEvent<{ replace?: boolean }>).detail
+      openFindRef.current(Boolean(detail?.replace))
+    }
+    window.addEventListener('inkspire:find', onFind)
+    return () => window.removeEventListener('inkspire:find', onFind)
+  }, [])
+  const closeFind = useCallback(() => {
+    setFindOpen(false)
+    setFindReplace(false)
+    viewRef.current?.focus()
+  }, [])
   const saveTimer = useRef<number>(0)
   const lastSaved = useRef<string>(doc.content)
   const latestText = useRef<string>(doc.content)
@@ -419,6 +381,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   const saveNow = useCallback(
     (text: string, immediate = false): Promise<boolean> => {
       window.clearTimeout(saveTimer.current)
+      // 外部改动的冲突还没处理：先别写盘，否则这次自动保存会盖掉磁盘上的新版本
+      if (vault.state.holdWrites) return Promise.resolve(false)
       if (text === lastSaved.current) return Promise.resolve(false)
       const run = async () => {
         const saved = await vault.saveContent(doc.id, text)
@@ -537,14 +501,13 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           ...markdownKeymap,
           ...defaultKeymap,
           ...historyKeymap,
-          ...searchKeymap,
+
           ...closeBracketsKeymap,
           // 表格/公式/Mermaid widget 聚焦时不抢 Tab
           { key: 'Tab', run: indentFromKeyboard, shift: outdentFromKeyboard },
         ]),
         closeBrackets(),
         ghostField,
-        search({ top: true }),
         autocompletion({
           override: [
             (ctx: CompletionContext) => {
@@ -594,6 +557,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         }),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
+            // 查找条开着时，正文一改就重算命中
+            if (findOpenRef.current) setDocVersion((v) => v + 1)
             const text = update.state.doc.toString()
             latestText.current = text
             if (isTauri) {
@@ -744,6 +709,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       parent: hostRef.current,
     })
     viewRef.current = view
+    setViewInstance(view)
     vault.discardPending = false
     if (import.meta.env.DEV) (window as any).__cmView = view
     // Front Matter 在阅读态收起；初始光标不能停在隐藏的元数据里。
@@ -884,6 +850,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       if (!vault.discardPending && text !== lastSaved.current) void vault.saveContent(doc.id, text)
       view.destroy()
       viewRef.current = null
+      setViewInstance(null)
       if (import.meta.env.DEV) delete (window as any).__cmView
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1043,6 +1010,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       return saveNow(view.state.doc.toString(), true)
     },
     isDirty: () => dirtyRef.current,
+    getText: () => viewRef.current?.state.doc.toString() ?? '',
     restoreAiEdit: (id) => restoreAiRef.current(id),
   }))
 
@@ -2087,6 +2055,10 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         // Esc 在输入法组合态是取消候选，不该关掉菜单
         if ((e.nativeEvent as KeyboardEvent).isComposing || e.keyCode === 229) return
         if (e.key !== 'Escape') return
+        if (findOpen) {
+          closeFind()
+          return
+        }
         if (suggestion) discardSuggestion()
         else if (aiMenu) {
           setAiMenu(false)
@@ -2257,6 +2229,17 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           </div>,
           document.body,
         )}
+
+      {findOpen && (
+        <FindBar
+          view={viewInstance}
+          withReplace={findReplace}
+          docVersion={docVersion}
+          focusToken={findFocusToken}
+          onClose={closeFind}
+          onFlash={(text, kind) => vault.flash(text, kind ?? 'info')}
+        />
+      )}
 
       <div className="editor-scroll">
         {empty && <div className="editor-empty" style={{ pointerEvents: 'none', position: 'absolute', inset: 0, zIndex: 0 }}>

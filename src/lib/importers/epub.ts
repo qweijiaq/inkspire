@@ -1,4 +1,3 @@
-import JSZip from 'jszip'
 import { htmlToMarkdown, collectImageSrcs } from './html'
 import { findHeadings, normalizeMarkdown, splitChapters, MIN_CHAPTER } from './chapter'
 import type { ChapterDraft, Diagnostic, QualityTier } from '../../types'
@@ -57,6 +56,7 @@ function mimeOf(path: string): string {
 }
 
 export async function parseEpub(buf: ArrayBuffer): Promise<ParsedDraft> {
+  const { default: JSZip } = await import('jszip')
   const zip = await JSZip.loadAsync(buf)
   const diagnostics: Diagnostic[] = []
   const containerFile = zip.file('META-INF/container.xml')
