@@ -625,13 +625,19 @@ const [sidebarOpen, setSidebarOpen] = useState(() => (typeof window === 'undefin
       if (!backup) return
     }
     vault.acknowledgeDisk(c.path, c.theirs)
+    // 收下磁盘版本的过程中继续按住自动保存：此刻编辑器里还是我的正文，
+    // 任何一次自动保存都会把刚写进磁盘的版本顶回去。
     const ok = await vault.saveContent(c.docId, c.theirs, 'restore')
     if (!ok) {
       vault.flash('磁盘版本没能读进来，先别关这个窗口', 'error')
       return
     }
+    // 编辑器里还是我的正文：把这段已经作废的未落盘编辑丢掉，别让它再写一次盘
+    editorRef.current?.discardPendingEdits()
     setEpoch((n) => n + 1)
     closeConflict()
+    // 等新编辑器按磁盘内容挂载完，再恢复自动保存。
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
     vault.setHoldWrites(false)
     await resyncDiskHash()
     vault.flash('已换成磁盘上的版本；你刚才的改动存成了同一目录下的备份文档', 'success')

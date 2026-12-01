@@ -7,6 +7,7 @@ import usageRaw from '../../docs/initial/项目使用.md?raw'
 import markdownRaw from '../../docs/initial/Markdown 支持.md?raw'
 import { cleanHeadingLinks, countWords, deriveTitle, makePreview, parseFrontMatter, serializeFrontMatter } from './md'
 import { assetUrl, dataUrlToBlob } from './assets'
+import { adoptsDiskContent, decideDiskMerge, diskDiverged } from './diskSync'
 
 import { qiniuReady, uploadBlobToQiniu } from './qiniu'
 
@@ -16,7 +17,7 @@ import { qiniuReady, uploadBlobToQiniu } from './qiniu'
  * 才能发现「别处也改了这份文件」，而不是拿内存里的版本直接盖掉。
  */
 const lastDisk = new Map<string, string>()
-const asLf = (s: string) => s.replace(/\r\n/g, '\n')
+
 
 const writeDisk = async (path: string, content: string): Promise<{ modified: number; size: number }> => {
   const res = await platform.vaultWrite(path, content)
@@ -1358,9 +1359,9 @@ export class Vault {
         const expected = lastDisk.get(doc.path)
         if (expected !== undefined) {
           const onDisk = await platform.vaultRead(doc.path).catch(() => null)
-          if (onDisk !== null && asLf(onDisk) !== asLf(expected) && asLf(onDisk) !== asLf(content)) {
+          if (diskDiverged(expected, onDisk, content)) {
             this.set({ savingDocId: null, holdWrites: true })
-            this.onExternalConflict?.({ docId: id, title: doc.title, path: doc.path, theirs: onDisk })
+            this.onExternalConflict?.({ docId: id, title: doc.title, path: doc.path, theirs: onDisk! })
             return false
           }
         }
@@ -1418,26 +1419,31 @@ export class Vault {
     // 读不出来的文件（超大 / 权限 / 编码问题）不能当成"磁盘上被删了"，
     // 否则内存里的正文、版本快照和收藏会被一次性清空。
     const unreadable = new Set(listing.skipped.map((s) => s.path))
-    // 记下磁盘上此刻的版本：下一次写盘前用它判断「是不是被人改过」。
-    for (const file of files) if (!unreadable.has(file.path)) lastDisk.set(file.path, file.content)
     const metaMap = new Map((metas ?? []).map((m) => [m.path, m]))
     const prev = new Map(this.state.docs.map((d) => [d.path, d]))
     const nextPaths = new Set(files.map((f) => f.path))
     let changed = 0
     let added = 0
+    // lastDisk 只在「这一份磁盘内容真的进了内存」时才更新：写盘前拿它做比对，
+    // 如果内存里还留着旧版本却把 lastDisk 记成新内容，下一次保存就会以为没人改过，
+    // 直接把别人的改动覆盖掉。
     const next: Document[] = files.map((file) => {
       const old = prev.get(file.path)
-      if (old && old.content === file.content) return old
-      // 有文档正在等用户决定「留谁的」，先别用磁盘版本覆盖它
-      if (old && old.id === keepId) return old
+      const action = decideDiskMerge({
+        hasMemory: !!old,
+        sameContent: old?.content === file.content,
+        awaitingChoice: !!old && old.id === keepId,
+        // 还有没落盘的编辑、或上次保存失败：内存里的内容比磁盘新，先不要用磁盘覆盖
+        hasSaveError: !!old && !!this.state.saveErrors[old.id],
+        saving: !!old && this.state.savingDocId === old.id,
+      })
+      if (action === 'adopt-new') added += 1
+      if (action === 'adopt') changed += 1
+      // 只有磁盘内容真的进了内存，才把它记成「磁盘上现在就是它」。
+      if (adoptsDiskContent(action)) lastDisk.set(file.path, file.content)
+      if (!old) return docFromFile(file, metaMap.get(file.path))
+      if (action !== 'adopt') return old
       const fresh = docFromFile(file, metaMap.get(file.path))
-      if (!old) {
-        added += 1
-        return fresh
-      }
-      // 还有没落盘的编辑、或上次保存失败：内存里的内容比磁盘新，先不要用磁盘覆盖
-      if (this.state.saveErrors[old.id] || this.state.savingDocId === old.id) return old
-      changed += 1
       return {
         ...fresh,
         createdAt: old.createdAt,

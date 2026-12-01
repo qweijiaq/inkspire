@@ -159,6 +159,8 @@ export interface EditorHandle {
   isDirty: () => boolean
   /** 编辑器里的正文（含还没落盘的编辑），冲突弹窗用它对比磁盘版本 */
   getText: () => string
+  /** 丢掉编辑器里还没落盘的编辑，改用仓库里的当前正文（「换成磁盘的版本」用它收尾） */
+  discardPendingEdits: () => void
   /** 回放到某条 AI 写入之前 */
   restoreAiEdit: (id: string) => Promise<boolean>
 }
@@ -387,6 +389,9 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       if (vault.state.holdWrites) return Promise.resolve(false)
       if (text === lastSaved.current) return Promise.resolve(false)
       const run = async () => {
+        // 定时器等待期间可能已经「换成磁盘的版本」：这时编辑器里的这段文字已经作废，
+        // 再写一次会把刚收下的磁盘版本顶回去。
+        if (vault.state.holdWrites || text === lastSaved.current) return false
         const saved = await vault.saveContent(doc.id, text)
         if (!saved) return false
         lastSaved.current = text
@@ -1013,6 +1018,21 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     },
     isDirty: () => dirtyRef.current,
     getText: () => viewRef.current?.state.doc.toString() ?? '',
+    discardPendingEdits: () => {
+      window.clearTimeout(saveTimer.current)
+      const view = viewRef.current
+      const text = vault.state.docs.find((d) => d.id === doc.id)?.content ?? view?.state.doc.toString() ?? ''
+      lastSaved.current = text
+      latestText.current = text
+      dirtyRef.current = false
+      setDirty(false)
+      if (view && view.state.doc.toString() !== text) {
+        view.dispatch({
+          changes: { from: 0, to: view.state.doc.length, insert: text },
+          annotations: [isolateHistory.of('full')],
+        })
+      }
+    },
     restoreAiEdit: (id) => restoreAiRef.current(id),
   }))
 
