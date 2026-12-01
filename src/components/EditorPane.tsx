@@ -1939,14 +1939,12 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     // 原文对不上再到全文找唯一匹配，都找不到就不写原位，退化成"在光标处插入"
     const ghost = view.state.field(ghostField)
     const original = suggestion.original ?? ''
-    let target: { from: number; to: number } | null = ghost
-      ? { from: clampPos(ghost.from, 0, full.length), to: clampPos(ghost.to, 0, full.length) }
+    // 续写/自定义的落点挂在幽灵上，润色/翻译的落点是发起时记下的选区；两边都按当前文档重新定位
+    const ghostTarget = ghost ? locateBlockRange(full, ghost.from, ghost.to, '') : null
+    const rangeTarget = suggestion.range
+      ? locateBlockRange(full, suggestion.range.from, suggestion.range.to, original)
       : null
-    if (target && original && full.slice(target.from, target.to) !== original) {
-      const at = full.indexOf(original)
-      if (at >= 0 && full.indexOf(original, at + original.length) < 0) target = { from: at, to: at + original.length }
-      else target = null
-    }
+    const target = ghostTarget ?? rangeTarget
     const replace = (from: number, to: number, insert: string) => {
       view.dispatch({
         changes: { from, to, insert },
@@ -1976,6 +1974,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     setSuggestion(null)
     saveNow(view.state.doc.toString(), true)
     vault.pet('happy', '采纳啦！✦', 2000)
+    // 采纳后把光标交还正文：用户紧接着按 ⌘Z 才能撤销这一步
+    view.focus()
   }
 
   const restoreEntry = async (entry: AiEdit, removeFrom = false): Promise<boolean> => {
