@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import { computeWindow, windowPadding } from '../lib/virtualList'
 import { vault, useVault } from '../store'
 import { Momo } from './Momo'
 import { extractHeadings, extractTags, parseFrontMatter } from '../lib/md'
@@ -21,6 +22,13 @@ const STATUS_LINE: Record<string, [string, string]> = {
   sleepy: ['墨墨睡着了', 'Zzz…'],
 }
 
+/** 与 .outline-item 的固定行高保持一致：等高才能只靠两个占位块撑住滚动条 */
+const ROW_H = 26
+/** 视口上下各多渲染几行，快速滚动时不至于露出白块 */
+const OVERSCAN = 6
+/** 少于这个数量就整段渲染，没必要为了 30 个标题算窗口 */
+const VIRTUAL_MIN = 200
+
 export function Outline({ onJump, onOpenDoc, onClose }: Props) {
   const state = useVault()
   const doc = state.docs.find((d) => d.id === state.activeId)
@@ -42,11 +50,31 @@ export function Outline({ onJump, onOpenDoc, onClose }: Props) {
   const [relatedBusy, setRelatedBusy] = useState(false)
   const [relatedNote, setRelatedNote] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
+  // 长文大纲上千个标题：只渲染可视窗口，否则每次输入都让浏览器重排整张列表
+  const [scrollTop, setScrollTop] = useState(0)
+  const [viewportH, setViewportH] = useState(520)
+  const scrollFrame = useRef(0)
 
   useEffect(() => {
-    const el = listRef.current?.querySelector('.outline-item.active') as HTMLElement | null
-    el?.scrollIntoView({ block: 'nearest' })
-  }, [activeLine])
+    const el = listRef.current
+    if (!el) return
+    const sync = () => setViewportH(el.clientHeight || 520)
+    sync()
+    if (typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
+
+  useEffect(() => {
+    const list = listRef.current
+    if (!list) return
+    // 光标所在的标题如果滚出视口，把它带回中间，而不是用 querySelector 找 .active
+    const top = activeLine * ROW_H
+    if (top < list.scrollTop || top + ROW_H > list.scrollTop + list.clientHeight) {
+      list.scrollTo({ top: Math.max(0, top - list.clientHeight / 2) })
+    }
+  }, [activeLine, viewportH])
 
   useEffect(() => {
     relatedRequest.current += 1
@@ -113,7 +141,18 @@ export function Outline({ onJump, onOpenDoc, onClose }: Props) {
           </button>
         )}
       </div>
-      <div className={`outline-list${headings.length === 0 ? ' is-empty' : ''}`} ref={listRef}>
+      <div
+        className={`outline-list${headings.length === 0 ? ' is-empty' : ''}`}
+        ref={listRef}
+        onScroll={(event) => {
+          const el = event.currentTarget
+          if (scrollFrame.current) return
+          scrollFrame.current = requestAnimationFrame(() => {
+            scrollFrame.current = 0
+            setScrollTop(el.scrollTop)
+          })
+        }}
+      >
         {headings.length === 0 && (
           // 空大纲不再留一大片空白：一行提示 + 一个能点的动作
           <div className="outline-empty">
@@ -125,20 +164,38 @@ export function Outline({ onJump, onOpenDoc, onClose }: Props) {
             )}
           </div>
         )}
-        {headings.map((h, i) => (
-          <button
-            key={`${h.line}-${i}`}
-            className={`outline-item lv${h.level}${activeLine === i ? ' active' : ''}`}
-            onClick={() => {
-              clickGuardRef.current = Date.now()
-              setActiveLine(i)
-              onJump(h.line)
-            }}
-            data-tip={h.text}
-          >
-            {h.text}
-          </button>
-        ))}
+        {(() => {
+          const win = headings.length > VIRTUAL_MIN
+            ? computeWindow(headings.length, ROW_H, scrollTop, viewportH, OVERSCAN)
+            : { start: 0, end: headings.length }
+          const pad = windowPadding(headings.length, win, ROW_H)
+          return (
+            <>
+              {pad.before > 0 && <div style={{ height: pad.before }} aria-hidden="true" />}
+              {headings.slice(win.start, win.end).map((h, offset) => {
+                const i = win.start + offset
+                return (
+                  <button
+                    key={`${h.line}-${i}`}
+                    type="button"
+                    className={`outline-item lv${h.level}${activeLine === i ? ' active' : ''}`}
+                    onClick={() => {
+                      clickGuardRef.current = Date.now()
+                      setActiveLine(i)
+                      onJump(h.line)
+                    }}
+                    data-tip={h.text}
+                    aria-posinset={i + 1}
+                    aria-setsize={headings.length}
+                  >
+                    {h.text}
+                  </button>
+                )
+              })}
+              {pad.after > 0 && <div style={{ height: pad.after }} aria-hidden="true" />}
+            </>
+          )
+        })()}
       </div>
       <div className="outline-related">
         <button type="button" className="outline-related-btn" onClick={() => void findRelated()} disabled={relatedBusy || !doc}>

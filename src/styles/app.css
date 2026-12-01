@@ -1113,7 +1113,10 @@ select {
   color: var(--ink-soft);
   padding: 4px 6px;
   border-radius: 6px;
-  line-height: 1.5;
+  /* 行高必须固定：Outline 用 ROW_H=26 算虚拟窗口，行高变了滚动位置会漂 */
+  height: 26px;
+  line-height: 18px;
+  box-sizing: border-box;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
