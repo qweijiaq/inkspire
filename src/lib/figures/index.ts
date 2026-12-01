@@ -404,6 +404,121 @@ export interface FigureIssue {
 
 const CN_NUM: Record<string, number> = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9, 十: 10 }
 
+/**
+ * 空壳节点：模型偷懒时会写「开始 / 结束 / 步骤 1 / 项目 2」这类占位词，
+ * 看着像图，其实没带上原文的任何信息。这里只认这些固定说法，不做模糊判断。
+ */
+const FILLER_LABEL =
+  /^(?:开始|开头|起始|结束|结尾|完成|步骤|环节|阶段|节点|项目|内容|要点|示例|第一部分|第二部分|第三部分|最后)\s*[一二三四五六七八九十\d]*$/
+
+/**
+ * 提示词泄漏：重试时我们会在消息里写「上一张不合格，请重做」这类说明，
+ * 有的模型会把说明本身当成内容画进图里。命中这些词就不是原文了。
+ */
+const META_LABEL = /(不合格|请重做|原文里的|占位词|节点必须|上一次|这条说明|不要用)/
+
+/** 模型给出的图是否值得再要一次：有硬错误、或者节点全是空壳/与原文不沾边 */
+/** 需要拿原文短句覆盖的标签：空壳，或者混进了提示词 */
+function isDirtyLabel(s: string): boolean {
+  return FILLER_LABEL.test(s.trim()) || META_LABEL.test(s)
+}
+
+export function figureNeedsRetry(issues: FigureIssue[]): boolean {
+  return issues.some((i) => i.level === 'error' || i.code === 'SOURCE_LOW_MATCH')
+}
+
+export interface FigureAttempt {
+  spec: FigureSpec
+  issues: FigureIssue[]
+}
+
+/**
+ * 生成图解的执行策略：不合格就再要一次，还不行就用原文短句兜底。
+ *
+ * 抽成纯函数是为了能单测——这段流程以前藏在组件里，只能靠人工点。
+ * ask(note) 负责真正调模型：note 为空是首轮，否则是「上一张哪里不行」。
+ */
+export async function withFigureRetry(
+  ask: (note?: string) => Promise<FigureAttempt>,
+  source: string,
+): Promise<{ spec: FigureSpec; issues: FigureIssue[]; retried: boolean; repaired: boolean }> {
+  const first = await ask()
+  if (!figureNeedsRetry(first.issues)) {
+    return { spec: first.spec, issues: first.issues, retried: false, repaired: false }
+  }
+  const note = first.issues.map((i) => i.message).slice(0, 3).join('；')
+  const second = await ask(`${note}。节点要用原文里的具体说法`)
+  if (!second.issues.some((i) => i.code === 'FILLER_LABELS' || i.code === 'META_LEAK')) {
+    return { spec: second.spec, issues: second.issues, retried: true, repaired: false }
+  }
+  const spec = repairFillerLabels(second.spec, source)
+  return { spec, issues: validateFigure(spec, source), retried: true, repaired: true }
+}
+
+/** 一张图里所有会显示在画面上的短语，用于判断是不是空壳 */
+function visiblePhrases(spec: FigureSpec): string[] {
+  const out: string[] = []
+  const push = (s?: string) => {
+    const t = (s ?? '').trim()
+    if (t) out.push(t)
+  }
+  if (spec.kind === 'compare') {
+    spec.left?.items.forEach(push)
+    spec.right?.items.forEach(push)
+  } else if (spec.kind === 'timeline') {
+    for (const e of spec.events ?? []) push(e.label)
+  } else if (spec.kind === 'quantity') {
+    for (const b of spec.bars ?? []) push(b.label)
+  } else if (spec.kind === 'architecture') {
+    for (const l of spec.layers ?? []) l.items.forEach(push)
+  } else {
+    for (const n of spec.nodes ?? []) push(n.label)
+  }
+  return out
+}
+
+/**
+ * 用原文关键词兜底替换空壳节点。
+ *
+ * 只做抽取、不做生成：把原文按句子/列表项切开，取短句当节点文字，
+ * 宁可粗糙也不编造。没有空壳时原样返回。
+ */
+export function repairFillerLabels(spec: FigureSpec, source: string): FigureSpec {
+  const phrases = visiblePhrases(spec)
+  const dirty = phrases.filter((p) => isDirtyLabel(p))
+  if (!dirty.length) return spec
+
+  const candidates = source
+    .split(/\n+|(?<=[。！？!?；;])/)
+    .map((line) => line.replace(/^\s*(?:[-*+]>?|#{1,6})\s*/, '').replace(/[*`_>]/g, '').replace(/\[\[([^\]|]+)(?:\|[^\]]+)?\]\]/g, '$1').trim())
+    .filter((line) => line.length >= 2 && line.length <= 26)
+    .filter((line) => !isDirtyLabel(line))
+    .filter((line) => !/^\|/.test(line))
+  if (!candidates.length) return spec
+
+  let cursor = 0
+  const next = () => candidates[Math.min(cursor++, candidates.length - 1)]
+  const repaired = JSON.parse(JSON.stringify(spec)) as FigureSpec
+  const swap = (s?: string) => {
+    if (!s) return s
+    return isDirtyLabel(s) ? next() : s
+  }
+  if (repaired.kind === 'compare') {
+    repaired.left?.items.forEach((_, i) => { if (repaired.left) repaired.left.items[i] = swap(repaired.left.items[i]) as string })
+    repaired.right?.items.forEach((_, i) => { if (repaired.right) repaired.right.items[i] = swap(repaired.right.items[i]) as string })
+  } else if (repaired.kind === 'timeline') {
+    repaired.events = (repaired.events ?? []).map((e) => ({ ...e, label: swap(e.label) as string }))
+  } else if (repaired.kind === 'quantity') {
+    repaired.bars = (repaired.bars ?? []).map((b) => ({ ...b, label: swap(b.label) as string }))
+  } else if (repaired.kind === 'architecture') {
+    repaired.layers = (repaired.layers ?? []).map((l) => ({ ...l, items: l.items.map((item) => swap(item) as string) }))
+  } else {
+    repaired.nodes = (repaired.nodes ?? []).map((n) => ({ ...n, label: swap(n.label) as string }))
+  }
+  repaired.annotations = [...(repaired.annotations ?? []), '节点文字取自原文短句']
+  return repaired
+}
+
 /** 确定性质量闸门：只做可测的规则，不调用模型 */
 export function validateFigure(spec: FigureSpec, source = ''): FigureIssue[] {
   const issues: FigureIssue[] = []
@@ -482,6 +597,18 @@ export function validateFigure(spec: FigureSpec, source = ''): FigureIssue[] {
   }
 
   if (spec.annotations && spec.annotations.length > 3) add('error', 'ANN_TOO_MANY', '注解最多 3 条')
+  const phrases = visiblePhrases(spec)
+  if (phrases.length) {
+    const leak = phrases.filter((p) => META_LABEL.test(p))
+    if (leak.length) {
+      add('error', 'META_LEAK', `图里的「${leak[0].slice(0, 12)}」是提示词，不是原文内容`)
+    }
+    const filler = phrases.filter((p) => FILLER_LABEL.test(p))
+    if (filler.length && filler.length >= Math.ceil(phrases.length / 2)) {
+      add('error', 'FILLER_LABELS', `图里 ${filler.length} 处是「${filler[0]}」这类占位词，没有带上原文的内容`)
+    }
+  }
+
   if (source.trim()) {
     const sourceText = source.toLowerCase()
     const tokens = new Set(

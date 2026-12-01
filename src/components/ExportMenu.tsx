@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom'
 import { useAnchoredPopover, useOutsideClose } from './ui/popover'
 import { vault, useVault } from '../store'
 import { isTauri, platform } from '../lib/platform'
-import { docxBlob, downloadBlob, epubBlob, htmlBlob, markdownBlob, printHtml } from '../lib/export'
+import { downloadBlob } from '../lib/download'
 import { Icon } from './ui/Icon'
 
 type Format = 'md' | 'html' | 'docx' | 'epub' | 'pdf'
@@ -30,20 +30,22 @@ export function ExportMenu() {
     setOpen(false)
     setBusy(format)
     try {
+      // 导出格式相关的库（markdown-it / docx / epub）都在这时候才下载
+      const exp = await import('../lib/export')
       let blob: Blob | null = null
       let name = ''
-      if (format === 'md') ({ blob, name } = markdownBlob(doc))
-      if (format === 'html') ({ blob, name } = await htmlBlob(doc))
-      if (format === 'docx') ({ blob, name } = await docxBlob(doc))
-      if (format === 'epub') ({ blob, name } = await epubBlob(doc))
+      if (format === 'md') ({ blob, name } = exp.markdownBlob(doc))
+      if (format === 'html') ({ blob, name } = await exp.htmlBlob(doc))
+      if (format === 'docx') ({ blob, name } = await exp.docxBlob(doc))
+      if (format === 'epub') ({ blob, name } = await exp.epubBlob(doc))
 
       if (format === 'pdf') {
         if (isTauri) {
-          const html = await htmlBlob(doc)
+          const html = await exp.htmlBlob(doc)
           const path = await platform.saveExport(`${doc.title}.print.html`, html.blob)
           await platform.openPath(path)
           vault.flash('已在默认浏览器打开，按 ⌘P 存为 PDF', 'info')
-        } else if (!(await printHtml(doc))) {
+        } else if (!(await exp.printHtml(doc))) {
           vault.flash('浏览器拦截了打印窗口', 'error')
         }
         return

@@ -35,9 +35,9 @@ import { coverBudget, recordCover } from '../lib/coverUsage'
 import { extractHeadings, parseFrontMatter, formatTime } from '../lib/md'
 import { blockInsert, clampPos, locateBlockRange, protectImagesForPolish, restoreImagesAfterPolish, splitBodyForPolish } from '../lib/aiPolish'
 import type { AISuggestion, Document, Mood, SourceRef } from '../types'
-import { FIGURE_LABEL, FIGURE_PLAN_PROMPT, FIGURE_PROMPT, figureExportSvg, figureMarkdown, parseFigurePlan, parseFigureResponse, renderFigureSvg, svgToPngBlob, validateFigure, type FigureIssue, type FigureSpec } from '../lib/figures'
+import { FIGURE_LABEL, FIGURE_PLAN_PROMPT, FIGURE_PROMPT, figureExportSvg, figureMarkdown, parseFigurePlan, parseFigureResponse, renderFigureSvg, svgToPngBlob, validateFigure, withFigureRetry, type FigureIssue, type FigureSpec } from '../lib/figures'
 import { Checkbox } from './ui/Checkbox'
-import { downloadBlob } from '../lib/export'
+import { downloadBlob } from '../lib/download'
 
 const inkHighlight = HighlightStyle.define([
   { tag: [tags.keyword, tags.modifier], color: 'var(--code-keyword)', fontWeight: '700' },
@@ -1392,14 +1392,32 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     }
     setFigureDraft({ loading: true, range })
     try {
-      const messages = [
-        { role: 'system' as const, content: FIGURE_PROMPT },
-        { role: 'user' as const, content: `把下面内容整理成一张图：\n\n${source.slice(0, 3000)}` },
-      ]
-      const raw = await streamChat(readyAi, messages, () => {}, controller.signal, { cache: true })
-      vault.recordUsage(JSON.stringify(messages).length, raw.length)
-      const spec = parseFigureResponse(raw)
-      setFigureDraft({ spec, range, issues: validateFigure(spec, source) })
+      // 重试说明单独成一条 user 消息（并把上一版回答带上），
+      // 否则模型容易把「请重做」这段说明本身画成节点
+      let prevRaw = ''
+      const ask = async (note?: string) => {
+        const messages: { role: 'system' | 'user' | 'assistant'; content: string }[] = [
+          { role: 'system', content: FIGURE_PROMPT },
+          { role: 'user', content: `把下面内容整理成一张图：\n\n${source.slice(0, 3000)}` },
+        ]
+        if (note && prevRaw) {
+          messages.push({ role: 'assistant', content: prevRaw })
+          messages.push({ role: 'user', content: `上一张图有问题：${note}。请只依据第一条消息里的原文重画，这条说明本身不是内容。` })
+        }
+        const raw = await streamChat(readyAi, messages, () => {}, controller.signal, { cache: true })
+        vault.recordUsage(JSON.stringify(messages).length, raw.length)
+        prevRaw = raw
+        return parseFigureResponse(raw)
+      }
+      // 不合格就再要一次，还不行用原文短句兜底（策略在 lib/figures 里，有单测）
+      const result = await withFigureRetry(async (note) => {
+        const spec = await ask(note)
+        return { spec, issues: validateFigure(spec, source) }
+      }, source)
+      if (result.repaired) {
+        vault.flash('图里的占位节点已换成原文短句，可以再点「重新生成」让模型重画', 'info')
+      }
+      setFigureDraft({ spec: result.spec, range, issues: result.issues })
     } catch (e: any) {
       if (e?.name === 'AbortError') return
       setFigureDraft({ loading: false, error: e?.message ?? String(e), range })

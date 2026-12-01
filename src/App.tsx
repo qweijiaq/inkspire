@@ -1,12 +1,10 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { vault, useVault } from './store'
 import { TopBar } from './components/TopBar'
 import { Sidebar } from './components/Sidebar'
 import { Outline } from './components/Outline'
 import { EditorPane, type EditorHandle } from './components/EditorPane'
 import { Pet } from './components/Pet'
-import { SettingsModal } from './components/SettingsModal'
-import { ImportModal } from './components/ImportModal'
 import { VersionsModal } from './components/VersionsModal'
 import { CommandPalette } from './components/CommandPalette'
 import { Momo } from './components/Momo'
@@ -15,11 +13,16 @@ import { isTauri, platform } from './lib/platform'
 import { ConfirmHost } from './components/ui/ConfirmHost'
 import { TooltipLayer, useGlobalTooltip } from './components/ui/Tooltip'
 import { Icon } from './components/ui/Icon'
-import { AiPanel } from './components/AiPanel'
-import { GraphModal } from './components/GraphModal'
-import { HealthModal } from './components/HealthModal'
-import { AiLogModal } from './components/AiLogModal'
 import { ConflictModal } from './components/ConflictModal'
+
+/* 只在真正打开时才拉整块代码：设置页、导入解析（pdf/docx/mammoth）、AI 抽屉、
+   知识图谱（cytoscape）、文档体检和版本历史都是按需加载，首屏只下载编辑器本体 */
+const SettingsModal = lazy(() => import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal })))
+const ImportModal = lazy(() => import('./components/ImportModal').then((m) => ({ default: m.ImportModal })))
+const AiPanel = lazy(() => import('./components/AiPanel').then((m) => ({ default: m.AiPanel })))
+const GraphModal = lazy(() => import('./components/GraphModal').then((m) => ({ default: m.GraphModal })))
+const HealthModal = lazy(() => import('./components/HealthModal').then((m) => ({ default: m.HealthModal })))
+const AiLogModal = lazy(() => import('./components/AiLogModal').then((m) => ({ default: m.AiLogModal })))
 
 export default function App() {
   const state = useVault()
@@ -839,12 +842,14 @@ export default function App() {
 
       {aiOpen && (
         <aside className="ai-drawer" aria-label="AI 助手">
+          <Suspense fallback={null}>
           <AiPanel
             onInsert={(text) => editorRef.current?.insertText(text, { block: true })}
             onOpenDoc={(id, line) => void openDoc(id, line)}
             getSelection={getSelection}
             onClose={() => setAiOpen(false)}
           />
+          </Suspense>
         </aside>
       )}
 
@@ -891,14 +896,16 @@ export default function App() {
       <ConfirmHost />
       <TooltipLayer tip={tip} />
       {state.settingsOpen && (
+        <Suspense fallback={null}>
         <SettingsModal
           onClose={() => {
             vault.setModal({ settingsOpen: false })
             void vault.flushSettings()
           }}
         />
+        </Suspense>
       )}
-      {state.importOpen && <ImportModal initialFiles={pendingFiles ?? undefined} onClose={() => { vault.setModal({ importOpen: false }); setPendingFiles(null) }} />}
+      {state.importOpen && <Suspense fallback={null}><ImportModal initialFiles={pendingFiles ?? undefined} onClose={() => { vault.setModal({ importOpen: false }); setPendingFiles(null) }} /></Suspense>}
       {state.versionsOpen && doc && (
         <VersionsModal
           doc={doc}
@@ -907,13 +914,16 @@ export default function App() {
         />
       )}
       {graphOpen && (
+        <Suspense fallback={null}>
         <GraphModal
           docs={state.docs}
           onOpenDoc={(id) => void openDoc(id)}
           onClose={() => setGraphOpen(false)}
         />
+        </Suspense>
       )}
       {healthOpen && (
+        <Suspense fallback={null}>
         <HealthModal
           docs={state.docs}
           onOpenDoc={(id, line) => void openDoc(id, line)}
@@ -923,14 +933,17 @@ export default function App() {
           }}
           onClose={() => setHealthOpen(false)}
         />
+        </Suspense>
       )}
       {aiLogOpen && doc && (
+        <Suspense fallback={null}>
         <AiLogModal
           docId={doc.id}
           docTitle={doc.title}
           onRestore={(id) => editorRef.current?.restoreAiEdit(id) ?? false}
           onClose={() => setAiLogOpen(false)}
         />
+        </Suspense>
       )}
       {conflict && (
         <ConflictModal

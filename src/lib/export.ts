@@ -392,13 +392,7 @@ export async function docxBlob(doc: Document): Promise<{ blob: Blob; name: strin
 
 /* ------------------------------- 保存 / 打印 ------------------------------- */
 
-export function downloadBlob(blob: Blob, name: string) {
-  const a = document.createElement('a')
-  a.href = URL.createObjectURL(blob)
-  a.download = name
-  a.click()
-  setTimeout(() => URL.revokeObjectURL(a.href), 4000)
-}
+export { downloadBlob } from './download'
 
 export async function printHtml(doc: Document) {
   const w = window.open('', '_blank')
