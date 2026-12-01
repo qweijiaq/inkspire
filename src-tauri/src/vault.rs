@@ -611,3 +611,639 @@ pub async fn vault_reveal(window: WebviewWindow, app: AppHandle) -> Result<(), S
     }
     Ok(())
 }
+/* ------------------------------- 回收站 ------------------------------- */
+
+/// 回收站条目。key 是 .trash 内的相对路径：
+/// docs 下是 <删除时间戳>/<原相对路径>，folders 下是 <毫秒>-<目录名>。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrashEntry {
+    pub key: String,
+    pub original: String,
+    pub name: String,
+    pub deleted_at: u64,
+    pub size: u64,
+}
+
+/// 本机当前 UTC 偏移（秒）。回收站目录名里的时间是本地时间，
+/// 用 date +%z 换算，避免为了一个时间戳引入时区依赖。
+fn local_utc_offset_secs() -> i64 {
+    if let Ok(out) = std::process::Command::new("date").arg("+%z").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let b = s.as_bytes();
+            if b.len() == 5 && (b[0] == b'+' || b[0] == b'-') {
+                if let (Ok(h), Ok(m)) = (s[1..3].parse::<i64>(), s[3..5].parse::<i64>()) {
+                    let v = h * 3_600 + m * 60;
+                    return if b[0] == b'-' { -v } else { v };
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Howard Hinnant 的 days_from_civil：(年, 月, 日) → Unix 天数。
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// 归档目录名 yyyyMMdd-HHmmss（同一秒删多篇时带 -2/-3 后缀）→ 毫秒时间戳。
+fn stamp_millis(stamp: &str, offset_secs: i64) -> Option<u64> {
+    let head = stamp.get(0..15)?;
+    if !head.is_ascii() || head.as_bytes()[8] != b'-' {
+        return None;
+    }
+    let num = |s: &str| -> Option<i64> {
+        if s.bytes().all(|b| b.is_ascii_digit()) {
+            s.parse::<i64>().ok()
+        } else {
+            None
+        }
+    };
+    let y = num(&head[0..4])?;
+    let mo = num(&head[4..6])?;
+    let d = num(&head[6..8])?;
+    let hh = num(&head[9..11])?;
+    let mi = num(&head[11..13])?;
+    let ss = num(&head[13..15])?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || hh > 23 || mi > 59 || ss > 59 {
+        return None;
+    }
+    if !(1970..=9999).contains(&y) {
+        return None;
+    }
+    let days = days_from_civil(y, mo as u32, d as u32);
+    let secs = days * 86_400 + hh * 3_600 + mi * 60 + ss - offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some((secs as u64) * 1000)
+}
+
+/// folders 归档名的毫秒前缀（<毫秒>-<目录名>）。
+fn millis_prefix(key: &str) -> Option<u64> {
+    let digits = key.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if !(10..=16).contains(&digits) || key.as_bytes().get(digits) != Some(&b'-') {
+        return None;
+    }
+    key[..digits].parse::<u64>().ok()
+}
+
+/// 去掉 <毫秒>- 前缀，还原归档前的目录名。
+fn strip_deleted_prefix(key: &str) -> &str {
+    let digits = key.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && key.as_bytes().get(digits) == Some(&b'-') {
+        let rest = &key[digits + 1..];
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    key
+}
+
+fn rel_file_name(rel: &str) -> String {
+    rel.rsplit('/').next().unwrap_or(rel).to_string()
+}
+
+/// 早期种子文档迁移留下的 .trash/legacy-<毫秒>-<文件名>。
+/// 这类文件不在 docs/folders 里，但同样是「删了还想找回」的内容，一并列出来。
+fn legacy_trash_parts(key: &str) -> Option<(u64, &str)> {
+    let rest = key.strip_prefix("legacy-")?;
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits == 0 || digits > 16 || rest.as_bytes().get(digits) != Some(&b'-') {
+        return None;
+    }
+    let ms = rest[..digits].parse::<u64>().ok()?;
+    let original = &rest[digits + 1..];
+    if original.is_empty() {
+        return None;
+    }
+    Some((ms, original))
+}
+
+/// 归档目录占用的字节数（递归累加文件大小，读不出来的按 0 算）。
+fn dir_size(dir: &Path) -> u64 {
+    WalkDir::new(dir)
+        .max_depth(16)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter_map(|e| e.metadata().ok())
+        .fold(0u64, |acc, m| acc.saturating_add(m.len()))
+}
+
+/// 扫一遍回收站：docs 下逐个文件列出，folders 下一个归档目录算一条。
+fn scan_trash(trash: &Path) -> Result<Vec<TrashEntry>, String> {
+    let mut out: Vec<TrashEntry> = Vec::new();
+    let offset = local_utc_offset_secs();
+    let docs = trash.join("docs");
+    if docs.is_dir() {
+        for entry in WalkDir::new(&docs)
+            .min_depth(2)
+            .max_depth(12)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = to_posix(&docs, entry.path());
+            let mut parts = rel.split('/');
+            let stamp = match parts.next() {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            let original = parts.collect::<Vec<_>>().join("/");
+            if original.is_empty() || original.split('/').any(|p| p.is_empty() || p == "..") {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            // 目录名决定删除时间；名字被改坏时退回文件 mtime，至少还能排上序
+            let deleted_at = stamp_millis(&stamp, offset)
+                .unwrap_or_else(|| modified_ms(&meta).max(0) as u64);
+            out.push(TrashEntry {
+                key: rel,
+                name: rel_file_name(&original),
+                original,
+                deleted_at,
+                size: meta.len(),
+            });
+        }
+    }
+    let folders = trash.join("folders");
+    if folders.is_dir() {
+        let rd = fs::read_dir(&folders).map_err(|e| format!("读取回收站失败: {e}"))?;
+        for d in rd.filter_map(|e| e.ok()) {
+            let key = d.file_name().to_string_lossy().to_string();
+            if key.is_empty() || key.starts_with('.') {
+                continue;
+            }
+            let path = d.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let original = strip_deleted_prefix(&key).to_string();
+            let deleted_at = millis_prefix(&key)
+                .unwrap_or_else(|| modified_ms(&meta).max(0) as u64);
+            let size = if meta.is_dir() { dir_size(&path) } else { meta.len() };
+            out.push(TrashEntry {
+                name: rel_file_name(&original),
+                key,
+                original,
+                deleted_at,
+                size,
+            });
+        }
+    }
+    if trash.is_dir() {
+        let rd = fs::read_dir(trash).map_err(|e| format!("读取回收站失败: {e}"))?;
+        for d in rd.filter_map(|e| e.ok()) {
+            let key = d.file_name().to_string_lossy().to_string();
+            let (ms, original) = match legacy_trash_parts(&key) {
+                Some((ms, original)) => (ms, original.to_string()),
+                None => continue,
+            };
+            let path = d.path();
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.file_type().is_symlink() || meta.is_dir() {
+                continue;
+            }
+            out.push(TrashEntry {
+                name: rel_file_name(&original),
+                key,
+                original,
+                deleted_at: ms,
+                size: meta.len(),
+            });
+        }
+    }
+    out.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at).then_with(|| a.key.cmp(&b.key)));
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn vault_trash_list(app: AppHandle) -> Result<Vec<TrashEntry>, String> {
+    let root = vault_root(&app)?;
+    scan_trash(&root.join(".trash"))
+}
+
+/// 把 key 解析成回收站里的真实路径 + 恢复后的原相对路径。
+fn locate_trash_entry(trash: &Path, key: &str) -> Result<(PathBuf, String), String> {
+    let rel = key.replace('\\', "/");
+    let rel = rel.trim_matches('/').to_string();
+    if rel.is_empty() || Path::new(&rel).is_absolute() || rel.split('/').any(|p| p.is_empty() || p == "..") {
+        return Err("非法回收站条目".into());
+    }
+    let doc_src = trash.join("docs").join(&rel);
+    let folder_src = trash.join("folders").join(&rel);
+    let (src, original) = if doc_src.exists() {
+        // docs 下第一段是删除时间戳目录，其余才是原相对路径
+        let mut parts = rel.split('/');
+        parts.next();
+        let original = parts.collect::<Vec<_>>().join("/");
+        (doc_src, original)
+    } else if rel.contains('/') {
+        return Err("回收站里已经没有这条记录了".into());
+    } else if folder_src.exists() {
+        (folder_src, strip_deleted_prefix(&rel).to_string())
+    } else if let Some((_ms, original)) = legacy_trash_parts(&rel) {
+        let src = trash.join(&rel);
+        if !src.is_file() {
+            return Err("回收站里已经没有这条记录了".into());
+        }
+        (src, original.to_string())
+    } else {
+        return Err("回收站里已经没有这条记录了".into());
+    };
+    if original.is_empty() || original.split('/').any(|p| p.is_empty() || p == "..") {
+        return Err("回收站条目路径异常".into());
+    }
+    ensure_in_trash(trash, &src)?;
+    Ok((src, original))
+}
+
+/// 解析出的路径必须在 .trash 内，挡住符号链接之类的越界。
+fn ensure_in_trash(trash: &Path, path: &Path) -> Result<(), String> {
+    let base = fs::canonicalize(trash).map_err(|e| format!("回收站不可用: {e}"))?;
+    let real = fs::canonicalize(path).map_err(|e| format!("回收站条目不可读: {e}"))?;
+    if real == base || !real.starts_with(&base) {
+        return Err("非法回收站路径".into());
+    }
+    Ok(())
+}
+
+/// 恢复时目标已存在就加 " 2"、" 3" 后缀，绝不覆盖现有文档。
+fn unique_restore_path(root: &Path, original: &str, is_dir: bool) -> Result<PathBuf, String> {
+    let p = Path::new(original);
+    let name = p.file_name().and_then(|x| x.to_str()).unwrap_or("恢复");
+    let (stem, ext) = if is_dir {
+        (name.to_string(), String::new())
+    } else {
+        match name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+            _ => (name.to_string(), String::new()),
+        }
+    };
+    let parent = p.parent().filter(|d| !d.as_os_str().is_empty());
+    let mut n = 2;
+    while n <= 999 {
+        let candidate = PathBuf::from(format!("{stem} {n}{ext}"));
+        let full = match parent {
+            Some(parent) => root.join(parent).join(&candidate),
+            None => root.join(&candidate),
+        };
+        if !full.exists() {
+            return Ok(full);
+        }
+        n += 1;
+    }
+    Err("同名文档太多，请先整理一下目录再恢复".into())
+}
+
+/// 跨设备时 rename 会失败，退回 copy + 删源。
+fn copy_dir(src: &Path, dst: &Path) -> Result<(), String> {
+    fs::create_dir_all(dst).map_err(|e| format!("创建目录失败: {e}"))?;
+    for entry in fs::read_dir(src).map_err(|e| format!("读取归档目录失败: {e}"))? {
+        let entry = entry.map_err(|e| format!("读取归档目录失败: {e}"))?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            copy_dir(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| format!("复制文件失败: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn move_out_of_trash(src: &Path, dst: &Path) -> Result<(), String> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            if src.is_dir() {
+                copy_dir(src, dst)?;
+                fs::remove_dir_all(src).map_err(|e| format!("恢复后清理回收站失败: {e}"))
+            } else {
+                fs::copy(src, dst).map_err(|e| format!("恢复文件失败: {e}"))?;
+                fs::remove_file(src).map_err(|e| format!("恢复后清理回收站失败: {e}"))
+            }
+        }
+    }
+}
+
+/// 恢复后把空的归档目录顺手删掉，回收站里不留空壳。
+fn prune_trash_dirs(trash: &Path, mut dir: Option<&Path>) {
+    while let Some(d) = dir {
+        if d == trash || !d.starts_with(trash) {
+            break;
+        }
+        let empty = fs::read_dir(d)
+            .map(|mut it| it.next().is_none())
+            .unwrap_or(false);
+        if !empty || fs::remove_dir(d).is_err() {
+            break;
+        }
+        dir = d.parent();
+    }
+}
+
+/// 恢复核心：只碰文件系统（索引与窗口校验留给命令层，便于单元测试）。
+fn restore_entry(root: &Path, trash: &Path, key: &str) -> Result<(String, bool), String> {
+    let (src, original) = locate_trash_entry(trash, key)?;
+    let is_dir = src.is_dir();
+    let final_rel = {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "写盘锁已损坏".to_string())?;
+        let dst = if root.join(&original).exists() {
+            unique_restore_path(root, &original, is_dir)?
+        } else {
+            root.join(&original)
+        };
+        // 目标路径逐段拒绝符号链接：恢复不能把文件顺着链接送出 vault
+        reject_symlinks(root, &original)?;
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+        move_out_of_trash(&src, &dst)?;
+        to_posix(root, &dst)
+    };
+    prune_trash_dirs(trash, src.parent());
+    Ok((final_rel, is_dir))
+}
+
+/// 永久删除核心，同样只碰文件系统。
+fn purge_entry(trash: &Path, key: &str) -> Result<(), String> {
+    let (src, _original) = locate_trash_entry(trash, key)?;
+    let is_dir = src.is_dir();
+    {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "写盘锁已损坏".to_string())?;
+        if is_dir {
+            fs::remove_dir_all(&src).map_err(|e| format!("永久删除失败: {e}"))?;
+        } else {
+            fs::remove_file(&src).map_err(|e| format!("永久删除失败: {e}"))?;
+        }
+    }
+    prune_trash_dirs(trash, src.parent());
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn vault_trash_restore(
+    window: WebviewWindow,
+    app: AppHandle,
+    key: String,
+) -> Result<String, String> {
+    ensure_main(&window)?;
+    let root = vault_root(&app)?;
+    let (final_rel, is_dir) = restore_entry(&root, &root.join(".trash"), &key)?;
+    // 索引补写放在锁外：单篇恢复只补这一篇，失败只留日志，不能影响恢复结果。
+    if !is_dir && final_rel.to_lowercase().ends_with(".md") {
+        let full = root.join(&final_rel);
+        if let Ok(content) = fs::read_to_string(&full) {
+            if content.len() as u64 <= MAX_BYTES {
+                let modified = fs::metadata(&full).map(|m| modified_ms(&m)).unwrap_or(0);
+                if let Err(e) = crate::index::upsert_doc(&app, &final_rel, &content, modified) {
+                    eprintln!("[index] upsert failed for {final_rel}: {e}");
+                }
+            }
+        }
+    }
+    Ok(final_rel)
+}
+
+#[tauri::command]
+pub async fn vault_trash_purge(
+    window: WebviewWindow,
+    app: AppHandle,
+    key: String,
+) -> Result<(), String> {
+    ensure_main(&window)?;
+    let root = vault_root(&app)?;
+    purge_entry(&root.join(".trash"), &key)
+}
+
+#[tauri::command]
+pub async fn vault_trash_empty(window: WebviewWindow, app: AppHandle) -> Result<usize, String> {
+    ensure_main(&window)?;
+    let root = vault_root(&app)?;
+    let trash = root.join(".trash");
+    // 先把条目数数出来，删完就统计不到了
+    let count = scan_trash(&trash)?.len();
+    {
+        let _guard = WRITE_LOCK.lock().map_err(|_| "写盘锁已损坏".to_string())?;
+        if let Ok(meta) = fs::symlink_metadata(&trash) {
+            if meta.file_type().is_symlink() {
+                return Err("回收站目录异常（是符号链接），已停止清空".into());
+            }
+            if meta.is_dir() {
+                fs::remove_dir_all(&trash).map_err(|e| format!("清空回收站失败: {e}"))?;
+            } else {
+                fs::remove_file(&trash).map_err(|e| format!("清空回收站失败: {e}"))?;
+            }
+        }
+        // 目录留着：后续删除还是要往里归档
+        fs::create_dir_all(&trash).map_err(|e| format!("重建回收站目录失败: {e}"))?;
+    }
+    Ok(count)
+}
+#[cfg(test)]
+mod trash_tests {
+    use super::*;
+
+    /// 临时目录：测试结束自己删，不碰真实 vault。
+    fn tmp_root(tag: &str) -> PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let p = std::env::temp_dir().join(format!("inkspire-trash-test-{tag}-{stamp}"));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn civil_days_round_trip() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+        assert_eq!(civil_from_days(days_from_civil(2026, 12, 1)), (2026, 12, 1));
+    }
+
+    #[test]
+    fn stamp_parses_local_time() {
+        // 2026-12-01 13:00:00 +08:00 == 2026-12-01 05:00:00 UTC
+        let expect = (days_from_civil(2026, 12, 1) * 86_400 + 5 * 3_600) as u64 * 1000;
+        assert_eq!(stamp_millis("20261201-130000", 8 * 3_600), Some(expect));
+        // 同一秒删多篇会带 -2 后缀，仍按前 15 位解析
+        assert_eq!(stamp_millis("20261201-130000-2", 8 * 3_600), Some(expect));
+        assert_eq!(stamp_millis("20261301-130000", 8 * 3_600), None);
+        assert_eq!(stamp_millis("随便起的名字", 8 * 3_600), None);
+        assert_eq!(stamp_millis("2026120", 8 * 3_600), None);
+    }
+
+    #[test]
+    fn folder_prefix_is_stripped() {
+        assert_eq!(strip_deleted_prefix("1764600000000-周会"), "周会");
+        assert_eq!(strip_deleted_prefix("周会"), "周会");
+        assert_eq!(strip_deleted_prefix("1764600000000-"), "1764600000000-");
+        assert_eq!(millis_prefix("1764600000000-周会"), Some(1_764_600_000_000));
+        assert_eq!(millis_prefix("周会"), None);
+        assert_eq!(millis_prefix("123-周会"), None);
+    }
+
+    #[test]
+    fn scan_lists_docs_files_and_folder_entries() {
+        let root = tmp_root("scan");
+        let trash = root.join(".trash");
+        let doc = trash.join("docs").join("20261201-130000").join("sub").join("周会.md");
+        fs::create_dir_all(doc.parent().unwrap()).unwrap();
+        fs::write(&doc, "hello").unwrap();
+        let folder = trash.join("folders").join("1764600000000-资料");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        fs::write(folder.join("a.md"), "abc").unwrap();
+
+        let list = scan_trash(&trash).unwrap();
+        assert_eq!(list.len(), 2, "docs 文件 + folders 目录各一条");
+        // 2026-12-01 的删除排在 2025 年的目录归档前面
+        assert_eq!(list[0].key, "20261201-130000/sub/周会.md");
+        assert_eq!(list[0].original, "sub/周会.md");
+        assert_eq!(list[0].name, "周会.md");
+        assert_eq!(list[0].size, 5);
+        assert_eq!(list[1].key, "1764600000000-资料");
+        assert_eq!(list[1].original, "资料");
+        assert_eq!(list[1].name, "资料");
+        assert!(list[1].size >= 3, "目录大小要递归累加子文件");
+        assert!(list[0].deleted_at > list[1].deleted_at);
+
+        // key → 实际路径 + 原相对路径
+        let (src, original) = locate_trash_entry(&trash, "20261201-130000/sub/周会.md").unwrap();
+        assert_eq!(original, "sub/周会.md");
+        assert!(src.is_file());
+        let (src, original) = locate_trash_entry(&trash, "1764600000000-资料").unwrap();
+        assert_eq!(original, "资料");
+        assert!(src.is_dir());
+        // 越界 key 一律拒绝
+        assert!(locate_trash_entry(&trash, "../escape.md").is_err());
+        assert!(locate_trash_entry(&trash, "/etc/passwd").is_err());
+        assert!(locate_trash_entry(&trash, "20261201-130000/不存在.md").is_err());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn restore_suffix_never_overwrites() {
+        let root = tmp_root("unique");
+        fs::write(root.join("周会.md"), "old").unwrap();
+        fs::create_dir_all(root.join("资料")).unwrap();
+        fs::create_dir_all(root.join("a")).unwrap();
+        fs::write(root.join("a").join("b.md"), "old").unwrap();
+
+        assert_eq!(unique_restore_path(&root, "周会.md", false).unwrap(), root.join("周会 2.md"));
+        assert_eq!(unique_restore_path(&root, "资料", true).unwrap(), root.join("资料 2"));
+        assert_eq!(unique_restore_path(&root, "a/b.md", false).unwrap(), root.join("a").join("b 2.md"));
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn restore_puts_file_back_and_renames_on_conflict() {
+        let root = tmp_root("restore");
+        let trash = root.join(".trash");
+        let archived = trash.join("docs").join("20261201-130000").join("sub").join("周会.md");
+        fs::create_dir_all(archived.parent().unwrap()).unwrap();
+        fs::write(&archived, "hello").unwrap();
+
+        // 目标不存在：回到原路径，归档目录空了要回收
+        let (rel, is_dir) = restore_entry(&root, &trash, "20261201-130000/sub/周会.md").unwrap();
+        assert_eq!(rel, "sub/周会.md");
+        assert!(!is_dir);
+        assert_eq!(fs::read_to_string(root.join("sub").join("周会.md")).unwrap(), "hello");
+        assert!(!trash.join("docs").join("20261201-130000").exists());
+
+        // 同名已存在：加 " 2"，不覆盖现有文档
+        let archived2 = trash.join("docs").join("20261202-090000").join("sub").join("周会.md");
+        fs::create_dir_all(archived2.parent().unwrap()).unwrap();
+        fs::write(&archived2, "second").unwrap();
+        let (rel, _) = restore_entry(&root, &trash, "20261202-090000/sub/周会.md").unwrap();
+        assert_eq!(rel, "sub/周会 2.md");
+        assert_eq!(fs::read_to_string(root.join("sub").join("周会.md")).unwrap(), "hello");
+        assert_eq!(fs::read_to_string(root.join("sub").join("周会 2.md")).unwrap(), "second");
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn restore_and_purge_folder_entries() {
+        let root = tmp_root("folder");
+        let trash = root.join(".trash");
+        let folder = trash.join("folders").join("1764600000000-资料");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        fs::write(folder.join("inner").join("a.md"), "abc").unwrap();
+
+        let (rel, is_dir) = restore_entry(&root, &trash, "1764600000000-资料").unwrap();
+        assert!(is_dir);
+        assert_eq!(rel, "资料");
+        assert!(root.join("资料").join("inner").join("a.md").is_file());
+        assert!(!trash.join("folders").join("1764600000000-资料").exists());
+
+        // 再归档一次，这次用彻底删除清掉
+        let again = trash.join("folders").join("1764600000001-资料2");
+        fs::create_dir_all(again.join("inner")).unwrap();
+        purge_entry(&trash, "1764600000001-资料2").unwrap();
+        assert!(!again.exists());
+
+        // 不存在的 key 要报错，不能悄悄成功
+        assert!(restore_entry(&root, &trash, "nope").is_err());
+        assert!(purge_entry(&trash, "nope").is_err());
+
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn legacy_archive_files_are_listed_and_restorable() {
+        let root = tmp_root("legacy");
+        let trash = root.join(".trash");
+        fs::create_dir_all(&trash).unwrap();
+        // 旧版种子文档迁移留下的归档（见前端 migrateLegacyDocs）
+        let legacy = trash.join("legacy-1764600000000-开始使用 Inkspire.md");
+        fs::write(&legacy, "# 开始使用 Inkspire").unwrap();
+        // 不带 legacy- 前缀的杂物不参与列表
+        fs::write(trash.join("说明.txt"), "x").unwrap();
+
+        let list = scan_trash(&trash).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].key, "legacy-1764600000000-开始使用 Inkspire.md");
+        assert_eq!(list[0].original, "开始使用 Inkspire.md");
+        assert_eq!(list[0].name, "开始使用 Inkspire.md");
+        assert_eq!(list[0].deleted_at, 1_764_600_000_000);
+
+        let (rel, is_dir) =
+            restore_entry(&root, &trash, "legacy-1764600000000-开始使用 Inkspire.md").unwrap();
+        assert_eq!(rel, "开始使用 Inkspire.md");
+        assert!(!is_dir);
+        assert_eq!(
+            fs::read_to_string(root.join("开始使用 Inkspire.md")).unwrap(),
+            "# 开始使用 Inkspire"
+        );
+        assert!(!legacy.exists());
+        assert!(trash.join("说明.txt").is_file(), "不认识的杂物不能被顺手删掉");
+
+        fs::remove_dir_all(&root).ok();
+    }
+}
+

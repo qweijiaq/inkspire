@@ -37,6 +37,10 @@ export default function App() {
   const [graphOpen, setGraphOpen] = useState(false)
   const [healthOpen, setHealthOpen] = useState(false)
   const [aiLogOpen, setAiLogOpen] = useState(false)
+  // 窄屏（≤760px）：顶栏换成「新建 + 更多」，桌宠也要避让正文
+  const [narrow, setNarrow] = useState(() => (typeof window === 'undefined' ? false : window.innerWidth <= 760))
+  // 首次进入的欢迎条；关掉后记进 localStorage，不再打扰
+  const [welcome, setWelcome] = useState(false)
   // 快捷键监听只挂一次，用 ref 读最新的弹层开合状态
   const overlaysRef = useRef({ graphOpen: false, healthOpen: false, aiLogOpen: false })
   overlaysRef.current = { graphOpen, healthOpen, aiLogOpen }
@@ -87,6 +91,41 @@ export default function App() {
     if (params.get('settings') === '1') vault.setModal({ settingsOpen: true })
     if (params.get('import') === '1') vault.setModal({ importOpen: true })
     if (params.get('palette') === '1') vault.setModal({ paletteOpen: true })
+  }, [])
+
+  // 视口跨过 760px 时同步窄屏标记（顶栏与桌宠都要跟着换形态）
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 760px)')
+    const sync = () => setNarrow(mq.matches)
+    sync()
+    mq.addEventListener('change', sync)
+    return () => mq.removeEventListener('change', sync)
+  }, [])
+
+  // 第一次打开才显示欢迎条
+  useEffect(() => {
+    if (!state.ready) return
+    let seen = true
+    try {
+      seen = localStorage.getItem('inkspire:welcomed') === '1'
+    } catch {
+      seen = false
+    }
+    if (!seen) setWelcome(true)
+  }, [state.ready])
+
+  // 没有打开的文档时，AI 事件会落到没有监听者的空处；统一给一句提示，别让点击像没反应
+  useEffect(() => {
+    const guard = () => {
+      if (vault.state.activeId) return
+      vault.flash('先打开一篇文档再用 AI', 'info')
+    }
+    window.addEventListener('inkspire:ai', guard)
+    window.addEventListener('inkspire:ai-actions', guard)
+    return () => {
+      window.removeEventListener('inkspire:ai', guard)
+      window.removeEventListener('inkspire:ai-actions', guard)
+    }
   }, [])
 
   useEffect(() => {
@@ -308,6 +347,40 @@ export default function App() {
     setMobileOpen(false)
   }, [])
 
+  // 重新生成三篇入门文档（只补缺失的，不会覆盖已改过的）
+  const restoreSeeds = useCallback(async () => {
+    await editorRef.current?.flush()
+    const added = await vault.restoreSeedDocs()
+    if (added) setEpoch((n) => n + 1)
+    return added
+  }, [])
+
+  // 打开某篇入门文档；已经被删掉就先补回来
+  const openSeedDoc = useCallback(
+    async (title: string) => {
+      const find = () => vault.state.docs.find((d) => d.title === title || d.path === `${title}.md`)
+      const hit = find()
+      if (hit) {
+        await openDoc(hit.id)
+        return
+      }
+      await restoreSeeds()
+      const again = find()
+      if (again) await openDoc(again.id)
+      else vault.flash(`没有找到《${title}》，可以在设置的数据分区里重新生成入门文档`, 'error')
+    },
+    [openDoc, restoreSeeds],
+  )
+
+  const dismissWelcome = useCallback(() => {
+    setWelcome(false)
+    try {
+      localStorage.setItem('inkspire:welcomed', '1')
+    } catch {
+      /* 隐私模式写不进去也没关系，本会话内不再显示 */
+    }
+  }, [])
+
   const reloadFromDisk = useCallback(async () => {
     if (!isTauri) {
       vault.flash('浏览器预览没有外部磁盘可刷新', 'info')
@@ -468,10 +541,11 @@ export default function App() {
 
   const focusMode = state.settings.focusMode
   const showSidebar = sidebarOpen && !focusMode
-  const showOutline = outlineOpen && !focusMode
+  // 空书桌时右侧大纲不该再占一列（没有文档就没有「本页大纲」）
+  const showOutline = outlineOpen && !focusMode && Boolean(doc)
 
   return (
-    <div className={`app${state.settings.focusMode ? ' focus-mode' : ''}${aiOpen ? ' ai-open' : ''}`} style={appStyle} data-theme={state.settings.theme}>
+    <div className={`app${state.settings.focusMode ? ' focus-mode' : ''}${aiOpen ? ' ai-open' : ''}${narrow ? ' narrow' : ''}`} style={appStyle} data-theme={state.settings.theme}>
       <TopBar
         onNewDoc={() => void newDoc()}
         onOpenImport={() => vault.setModal({ importOpen: true })}
@@ -490,6 +564,36 @@ export default function App() {
           })
         }}
       />
+
+      {welcome && (
+        <div
+          role="region"
+          aria-label="新手引导"
+          style={{
+            flex: 'none',
+            display: 'flex',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 8,
+            padding: '8px 14px',
+            borderBottom: '2.5px solid var(--line)',
+            background: 'var(--card)',
+            fontSize: 12.5,
+            color: 'var(--ink-soft)',
+          }}
+        >
+          <Icon name="book" size={15} />
+          <span style={{ color: 'var(--ink)', fontWeight: 700 }}>这里是你的本地笔记</span>
+          <span>内容都是磁盘上的 .md 文件，不上传云端。先看这三篇：</span>
+          {['项目介绍', '项目使用', 'Markdown 支持'].map((title) => (
+            <button key={title} className="welcome-chip" onClick={() => void openSeedDoc(title)} data-tip={`打开《${title}》`}>
+              {title}
+            </button>
+          ))}
+          <span style={{ flex: 1, minWidth: 8 }} />
+          <button className="tbtn" onClick={dismissWelcome}>知道了</button>
+        </div>
+      )}
 
       <div className={`workspace${showSidebar ? '' : ' sidebar-collapsed'}${showOutline ? '' : ' outline-collapsed'}${mobileOpen ? ' mobile-sidebar-open' : ''}`}>
         <Sidebar
@@ -533,10 +637,11 @@ export default function App() {
             <div className="editor-empty">
               <Momo mood="happy" className="big" />
               <div style={{ fontWeight: 800, fontSize: 16, color: 'var(--ink)' }}>书桌是空的</div>
-              <div>新建一篇文档，或把 PDF / EPUB / Markdown 拖进窗口。</div>
+              <div>新建一篇文档，或把 PDF / EPUB / Markdown 拖进窗口；也可以先生成三篇入门文档看看它能做什么。</div>
               <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
                 <button className="tbtn primary" onClick={() => void newDoc()}><Icon name="plus" size={15} /> 新建文档</button>
                 <button className="tbtn" onClick={() => vault.setModal({ importOpen: true })}><Icon name="download" size={15} /> 导入文件</button>
+                <button className="tbtn" onClick={() => void restoreSeeds()}><Icon name="book" size={15} /> 重新生成入门文档</button>
               </div>
             </div>
           </div>
@@ -551,6 +656,24 @@ export default function App() {
         )}
       </div>
 
+      {/* 窄屏桌宠收进右下角并缩小、降不透明，避免浮在正文上压字 */}
+      {!isTauri && narrow && (
+        <style>{`
+          .app.narrow .pet {
+            left: auto !important;
+            top: auto !important;
+            right: 6px !important;
+            bottom: calc(42px + env(safe-area-inset-bottom, 0px)) !important;
+            transform: scale(0.42) !important;
+            transform-origin: bottom right;
+            opacity: 0.5 !important;
+          }
+          .app.narrow .pet:hover,
+          .app.narrow .pet:focus-within {
+            opacity: 1 !important;
+          }
+        `}</style>
+      )}
       {!isTauri && <Pet />}
 
       {aiOpen && (

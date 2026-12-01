@@ -28,6 +28,16 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
   useDialogA11y(dialogRef, onClose)
 
   const commands = useMemo<Command[]>(() => {
+    const hasDoc = state.docs.some((d) => d.id === state.activeId)
+    // AI 命令要发给编辑器；没有文档时编辑器没挂载，事件会石沉大海，所以先提示再返回
+    const runAi = (detail: Record<string, unknown>) => {
+      onClose()
+      if (!hasDoc) {
+        vault.flash('先打开一篇文档', 'info')
+        return
+      }
+      window.dispatchEvent(new CustomEvent('inkspire:ai', { detail }))
+    }
     return [
       { label: '新建文档', kbd: '⌘N', run: () => { onClose(); onNewDoc() } },
       { label: '打开今日笔记（Daily Note）', kbd: '⌘⇧D', run: () => { onClose(); void vault.openDailyNote() } },
@@ -36,9 +46,19 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
       { label: '从模板新建：周报', run: () => { onClose(); void vault.createFromTemplate('weekly') } },
       { label: '从模板新建：项目计划', run: () => { onClose(); void vault.createFromTemplate('project') } },
       { label: '导入文件（PDF / EPUB / DOCX…）', run: () => { onClose(); onOpenImport() } },
+      {
+        label: '重新生成入门文档',
+        hint: '只补回缺失的，不覆盖已有内容',
+        run: () => {
+          onClose()
+          void vault.restoreSeedDocs().then((n) => vault.flash(n > 0 ? `已补回 ${n} 篇入门文档` : '入门文档都在，无需补回', 'success'))
+        },
+      },
       { label: '在全部文档中搜索', kbd: '⌘⇧F', run: () => { onClose(); vault.setSidebar('search') } },
       { label: '打开设置', run: () => { onClose(); onOpenSettings() } },
+      { label: '查看快捷键', hint: '设置 › 快捷键', run: () => { onClose(); vault.openSettings('shortcuts') } },
       { label: '版本历史', run: () => { onClose(); onOpenVersions() } },
+      { label: '最近删除（找回刚删的文档）', hint: '设置 › 数据', run: () => { onClose(); vault.openSettings('data') } },
       { label: '文档体检：断链 / 孤岛 / 重复标题', run: () => { onClose(); onOpenHealth() } },
       { label: '知识图谱：查看双链关系', run: () => { onClose(); onOpenGraph() } },
       {
@@ -61,44 +81,44 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
       {
         label: 'AI：接着写（当前光标）',
         hint: '让墨墨续写一段，Tab/采纳后插入',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'continue' } })) },
+        run: () => runAi({ mode: 'continue' }),
       },
       {
         label: 'AI：润色选中文字',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'rewrite' } })) },
+        run: () => runAi({ mode: 'rewrite' }),
       },
       {
         label: 'AI：全文润色并统一排版',
         hint: '保留事实与结构，输出完整 Markdown 供 diff 确认',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'polish-doc' } })) },
+        run: () => runAi({ mode: 'polish-doc' }),
       },
       {
         label: 'AI：解释选中文字',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'custom', instruction: '用简洁的中文解释选中的文字，指出可能的歧义或问题。' } })) },
+        run: () => runAi({ mode: 'custom', instruction: '用简洁的中文解释选中的文字，指出可能的歧义或问题。' }),
       },
       {
         label: 'AI：生成小标题',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'polish-headings' } })) },
+        run: () => runAi({ mode: 'polish-headings' }),
       },
       {
         label: 'AI：把选中内容生成图解',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'figure' } })) },
+        run: () => runAi({ mode: 'figure' }),
       },
       {
         label: 'AI：为整篇文档生成配图提纲',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'figure-plan' } })) },
+        run: () => runAi({ mode: 'figure-plan' }),
       },
       {
         label: 'AI：生成文章封面图',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'cover' } })) },
+        run: () => runAi({ mode: 'cover' }),
       },
       {
         label: 'AI：撤销上次 AI 写入',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'undo-ai' } })) },
+        run: () => runAi({ mode: 'undo-ai' }),
       },
       {
         label: 'AI：打开操作日志与 diff 回放',
-        run: () => { onClose(); window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'ai-log' } })) },
+        run: () => runAi({ mode: 'ai-log' }),
       },
       {
         label: '打开 AI 问答（跨库检索）',
@@ -116,7 +136,7 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
       { label: '从磁盘刷新（外部修改）', run: () => { onClose(); onReloadFromDisk() } },
       { label: '导出全部数据（JSON 备份）', run: () => { onClose(); void vault.exportBackup() } },
     ]
-  }, [state.settings, onClose, onNewDoc, onOpenImport, onOpenSettings, onOpenVersions, onOpenGraph, onOpenHealth, onReloadFromDisk])
+  }, [state.settings, state.docs, state.activeId, onClose, onNewDoc, onOpenImport, onOpenSettings, onOpenVersions, onOpenGraph, onOpenHealth, onReloadFromDisk])
 
   // 全库文档索引：标题 + 正文前 4000 字小写化，按 doc.id 缓存，只为改动过的文档重建
   const lowerCacheRef = useRef(new Map<string, { content: string; lower: string }>())
@@ -141,7 +161,7 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
 
   const filtered = useMemo<{ items: Command[]; more: number }>(() => {
     const needle = q.trim().toLowerCase()
-    if (!needle) return { items: commands.slice(0, 12), more: 0 }
+    if (!needle) return { items: commands.slice(0, 20), more: 0 }
     const matched = commands.filter((c) => (c.label + (c.hint ?? '')).toLowerCase().includes(needle))
     // 标题 + 正文片段匹配全部文档，但只构造前 50 条结果对象，其余只计数
     const docItems: Command[] = []
@@ -217,6 +237,7 @@ export function CommandPalette({ onClose, onOpenDoc, onNewDoc, onOpenImport, onO
             </div>
           ))}
           {!filtered.items.length && <div className="palette-empty">没有匹配的命令</div>}
+          {!q.trim() && <div className="palette-more">共 {commands.length} 条命令，输入关键词可搜索全部</div>}
           {filtered.more > 0 && <div className="palette-more">还有 {filtered.more} 条结果，换个关键词缩小范围</div>}
         </div>
       </div>

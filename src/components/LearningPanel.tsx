@@ -4,7 +4,6 @@ import { readingAgo, useReading } from '../lib/reading'
 import { Momo } from './Momo'
 import { QuizModal } from './QuizModal'
 import { GrowthReport } from './GrowthReport'
-import { Icon } from './ui/Icon'
 
 function dueLabel(card: LearningCard) {
   const days = Math.ceil((card.due - Date.now()) / 86_400_000)
@@ -23,15 +22,17 @@ export function LearningPanel({ onOpenDoc }: { onOpenDoc: (id: string, line?: nu
   const [tab, setTab] = useState<'due' | 'all'>('due')
   const [quiz, setQuiz] = useState(false)
   const [report, setReport] = useState(false)
-  const badges = [
-    { id: 'first', label: '第一张卡', earned: state.cards.length >= 1 },
-    { id: 'ten', label: '十张卡', earned: state.cards.length >= 10 },
-    { id: 'week', label: '连续 7 天', earned: state.streak >= 7 },
-    { id: 'review25', label: '复习 25 次', earned: state.reviews >= 25 },
-    { id: 'review100', label: '复习 100 次', earned: state.reviews >= 100 },
-  ]
 
   const reveal = (id: string) => setRevealed((prev) => new Set(prev).add(id))
+  // 空态给一个真的能点的下一步：有阅读记录就回到那篇文档，没有就把建卡路径说清楚
+  const lastRead = reading[0]
+  const emptyAction = lastRead ? (
+    <div className="learning-empty-action">
+      <button type="button" className="tbtn" onClick={() => onOpenDoc(lastRead.docId, Math.max(0, lastRead.line - 1))}>
+        回到《{lastRead.title}》
+      </button>
+    </div>
+  ) : null
 
   return (
     <div className="learning-panel">
@@ -43,23 +44,18 @@ export function LearningPanel({ onOpenDoc }: { onOpenDoc: (id: string, line?: nu
         </div>
       </div>
 
+      {/* 只展示能准确算出来的数字：不显示连续天数/徽章，避免把共学变成打卡 */}
       <div className="learning-stats">
-        <div><b>{state.streak}</b><span>连续学习天数</span></div>
         <div><b>{due.length}</b><span>待复习</span></div>
+        <div><b>{weekCards}</b><span>本周新增</span></div>
         <div><b>{state.cards.length}</b><span>卡片总数</span></div>
       </div>
 
       <div className="learning-week">本周新增 {weekCards} 张 · 累计复习 {state.reviews} 次</div>
 
       <div className="learning-report-row">
-        <button type="button" onClick={() => setReport(true)}>本周报告</button>
+        <button type="button" onClick={() => setReport(true)}>本周回顾</button>
         {stale.length > 0 && <span>有 {stale.length} 张卡超过 14 天没复习</span>}
-      </div>
-
-      <div className="learning-badges">
-        {badges.map((b) => (
-          <span key={b.id} className={b.earned ? 'on' : ''}><Icon name={b.earned ? 'check' : 'circle'} size={11} /> {b.label}</span>
-        ))}
       </div>
 
       {reading.length > 0 && (
@@ -81,11 +77,16 @@ export function LearningPanel({ onOpenDoc }: { onOpenDoc: (id: string, line?: nu
       </div>
 
       {quiz && <QuizModal cards={state.cards} onClose={() => setQuiz(false)} />}
-      {report && <GrowthReport learning={state} reading={reading} onClose={() => setReport(false)} />}
+      {report && <GrowthReport learning={state} reading={reading} onClose={() => setReport(false)} onOpenDoc={onOpenDoc} />}
 
       {tab === 'due' && (
         <div className="learning-list">
-          {!due.length && <div className="learning-empty">今天没有到期卡片。选中文字点「记住」，墨墨会帮你做一张卡。</div>}
+          {!due.length && (
+            <div className="learning-empty">
+              今天没有到期卡片。在正文里选中一段话，工具条上点「记住」，墨墨会帮你做一张卡。
+              {emptyAction}
+            </div>
+          )}
           {due.map((card) => (
             <div className="learning-card" key={card.id}>
               <div className="learning-card-meta">{card.docTitle}<span>复习 {card.reviews} 次</span></div>
@@ -111,7 +112,12 @@ export function LearningPanel({ onOpenDoc }: { onOpenDoc: (id: string, line?: nu
 
       {tab === 'all' && (
         <div className="learning-list">
-          {!state.cards.length && <div className="learning-empty">还没有卡片。</div>}
+          {!state.cards.length && (
+            <div className="learning-empty">
+              还没有卡片。选中一段想留住的话，点工具条上的「记住」，它就会出现在这里。
+              {emptyAction}
+            </div>
+          )}
           {state.cards.map((card) => (
             <div className="learning-card" key={card.id}>
               <div className="learning-card-meta">{card.docTitle}<span>{dueLabel(card)}</span></div>

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { vault, useVault } from '../store'
+import { SEED_WORD_BASELINE } from '../lib/vault'
 import { isTauri } from '../lib/platform'
 import { Momo } from './Momo'
 import { extractTags, extractWikiLinks, formatTime } from '../lib/md'
@@ -183,6 +184,15 @@ export function Sidebar({ onOpenDoc, onNewDoc, onOpenImport, onOpenGraph, onRena
   }, [query])
 
   const tree = useMemo(() => buildTree(state.docs, state.folders), [state.docs, state.folders])
+  // 种子文档的字数不算用户产出：按入门文档的初始字数扣掉，只留用户自己写的增量
+  const writtenWords = useMemo(
+    () =>
+      state.docs.reduce(
+        (n, d) => n + Math.max(0, d.wordCount - (SEED_WORD_BASELINE[d.path] ?? 0)),
+        0,
+      ),
+    [state.docs],
+  )
   const favorites = state.docs.filter((d) => d.favorite)
   const recent = state.recent.map((id) => state.docs.find((d) => d.id === id)).filter(Boolean) as Document[]
   const localResults: SearchResult[] = useMemo(
@@ -413,8 +423,10 @@ const moveFolderOptions = [
             onClick={async () => {
               const ok = await confirmDialog({
                 title: '删除文档',
-                message: `确定删除《${doc.title}》吗？${isTauri ? '文件会从磁盘上移除。' : '此操作不可撤销。'}`,
-                confirmText: '删除',
+                message: isTauri
+                  ? `《${doc.title}》会移到 vault 的 .trash，之后可在「设置 → 数据 → 最近删除」里恢复。`
+                  : `《${doc.title}》会移入本机的「最近删除」（数据存在浏览器 IndexedDB），之后可在「设置 → 数据 → 最近删除」里恢复。`,
+                confirmText: '移到最近删除',
                 danger: true,
               })
               if (ok) void vault.remove(doc.id)
@@ -493,9 +505,9 @@ const moveFolderOptions = [
                       const ok = await confirmDialog({
                         title: '删除文件夹',
                         message: isTauri
-                          ? `《${f.name}》及其中 ${count} 篇文档会移到 vault 的 .trash，不会永久删除，可从磁盘找回。`
-                          : `删除《${f.name}》及其中 ${count} 篇文档？浏览器预览数据会被移除。`,
-                        confirmText: isTauri ? '归档文件夹' : '删除',
+                          ? `《${f.name}》及其中 ${count} 篇文档会移到 vault 的 .trash，不会永久删除，之后可在「设置 → 数据 → 最近删除」里恢复。`
+                          : `《${f.name}》及其中 ${count} 篇文档会移入本机的「最近删除」（数据存在浏览器 IndexedDB），之后可在「设置 → 数据 → 最近删除」里恢复。`,
+                        confirmText: '移到最近删除',
                         danger: true,
                       })
                       if (!ok) return
@@ -615,7 +627,24 @@ const moveFolderOptions = [
             {query && searchMode === 'semantic' && semanticMessage && (
               <div className={`search-semantic-state${semanticBusy ? ' busy' : ''}`}>{semanticMessage}</div>
             )}
-            {query && !(searchMode === 'semantic' && (semanticBusy || semanticMessage)) && results.length === 0 && <div className="empty-hint">没有找到「{query}」</div>}
+            {query && !(searchMode === 'semantic' && (semanticBusy || semanticMessage)) && results.length === 0 && (
+              <div className="empty-hint">
+                没有找到「{query}」。换个词试试，或者清空筛选从全部文档里找。
+                <div className="empty-hint-action">
+                  <button
+                    type="button"
+                    className="tbtn"
+                    onClick={() => {
+                      setQuery('')
+                      // 同步全局搜索状态，编辑器里的高亮与文档列表才会一起清掉
+                      vault.setSearchQuery('')
+                    }}
+                  >
+                    清空筛选
+                  </button>
+                </div>
+              </div>
+            )}
             {results.map((r) => (
               <div
                 key={r.docId}
@@ -648,7 +677,14 @@ const moveFolderOptions = [
         {state.sidebar === 'tags' && (
           <>
             <div className="side-section-title">全部标签</div>
-            {tags.length === 0 && <div className="empty-hint">还没有标签。在正文里写 #tags 就会自动收集。</div>}
+            {tags.length === 0 && (
+              <div className="empty-hint">
+                还没有标签。用一篇文档开头，在正文里写 #读书 这样的井号词，标签页就会自动收集它。
+                <div className="empty-hint-action">
+                  <button type="button" className="tbtn" onClick={onNewDoc}>新建一篇文档</button>
+                </div>
+              </div>
+            )}
             {tags.map(([name, info]) => (
               <div
                 key={name}
@@ -682,7 +718,18 @@ const moveFolderOptions = [
 
         {state.sidebar === 'links' && (
           <>
-            {!active && <div className="empty-hint">先打开一篇文档。</div>}
+            {!active && (
+              <div className="empty-hint">
+                先打开一篇文档，才能看到它的反向链接与提及。
+                {recent[0] && (
+                  <div className="empty-hint-action">
+                    <button type="button" className="tbtn" onClick={() => onOpenDoc(recent[0].id)}>
+                      打开最近文档《{recent[0].title}》
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             {active && (
               <>
                 <div className="side-section-title">
@@ -773,7 +820,13 @@ const moveFolderOptions = [
 
       <div className="side-foot">
         <Momo mood={state.mood} className="momo-mini" />
-        <span>墨墨陪你写了 <b>{state.docs.reduce((n, d) => n + d.wordCount, 0).toLocaleString()}</b> 字</span>
+        <span>
+          {writtenWords > 0 ? (
+            <>墨墨陪你写了 <b>{writtenWords.toLocaleString()}</b> 字</>
+          ) : (
+            <>墨墨在等你的第一行</>
+          )}
+        </span>
       </div>
 
       {moving && createPortal(

@@ -7192,3 +7192,166 @@ figcaption {
 body.tree-dragging {
   user-select: none;
 }
+
+/* ==================================================================
+   首用走查修复（ui-polish）：只做增补，不改动上面的规则
+   覆盖：空态给下一步 / 触屏操作可见 / 共学与本周回顾去打卡化 /
+        导入失败建议 / ≤760 状态栏被裁 / 桌宠压文件树
+   ================================================================== */
+
+/* 空态里的一步动作：侧栏搜索无结果、标签空、链接页未打开文档都用这个间距 */
+.empty-hint-action {
+  margin-top: 8px;
+}
+
+/* 大纲为空（无标题）：一行提示 + 「跳到文首」，不再留一大片空白 */
+.outline-list.is-empty {
+  padding-top: 2px;
+}
+.outline-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1.5px dashed var(--line-soft);
+  border-radius: 8px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink-faint);
+}
+.outline-empty .tbtn {
+  padding: 3px 9px;
+  font-size: 11px;
+}
+
+/* 共学空态里的按钮（回到最近读的那篇文档） */
+.learning-empty-action {
+  margin-top: 8px;
+}
+
+/* 本周回顾：读过的文档列表（替代原来的徽章区） */
+.report-docs {
+  display: grid;
+  gap: 3px;
+  margin-top: 10px;
+}
+.report-docs-title {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.6px;
+  color: var(--ink-faint);
+}
+.report-docs-empty {
+  margin: 2px 0 0;
+  font-size: 10.5px;
+  color: var(--ink-faint);
+}
+.report-docs button {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 6px;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  background: var(--paper);
+  text-align: left;
+}
+.report-docs button:hover {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+.report-docs b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11.5px;
+}
+.report-docs span {
+  flex: none;
+  font-size: 10px;
+  color: var(--ink-faint);
+}
+
+/* 导入失败：原始报错下面接一句能照着做的建议 */
+.import-advice {
+  display: block;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+}
+
+/* 触屏设备没有 hover：文件树/文件夹的操作按钮必须常显，否则等于没有入口。
+   （≤760 已有常显规则；这里补平板与触屏桌面宽度） */
+@media (hover: none) {
+  .row-actions,
+  .folder-actions {
+    display: flex;
+  }
+  .tree-row .icon-btn,
+  .folder-actions button {
+    min-width: 26px;
+    min-height: 26px;
+  }
+  /* 210px 侧栏放不下「标题 + 时间 + 4 个按钮」，触屏上先让时间戳让位，标题才不会被挤断 */
+  .tree-row .row-sub {
+    display: none;
+  }
+}
+
+/* ≤760：状态栏一行放不下时横向滚动，而不是换行被 30px 高度裁掉 */
+@media (max-width: 760px) {
+  .statusbar {
+    gap: 10px;
+    padding: 0 10px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: nowrap;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+  }
+  .statusbar::-webkit-scrollbar {
+    display: none;
+  }
+  .statusbar > span,
+  .statusbar .right,
+  .statusbar .right > * {
+    flex: none;
+    white-space: nowrap;
+  }
+}
+
+/* 761–1120：桌宠停在侧栏左下，会压住文件树最后几行。
+   只给文件列表补底部空档；桌宠隐藏时 Pet 不渲染，:has 不命中，不会留下多余留白。 */
+@media (min-width: 761px) and (max-width: 1120px) {
+  .app:has(.pet) .side-body {
+    padding-bottom: 108px;
+  }
+}
+
+/* 首次欢迎条里的三篇入门文档入口。`.chip` 只在编辑器工具条里有完整样式，
+   放在这里必须自带胶囊样式，否则看起来像三个纯文本词。 */
+.welcome-chip {
+  display: inline-flex;
+  align-items: center;
+  height: 26px;
+  padding: 0 10px;
+  border: 2px solid var(--line);
+  border-radius: 999px;
+  background: var(--paper);
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+  transition: transform 0.08s ease, box-shadow 0.08s ease;
+}
+.welcome-chip:hover {
+  transform: translateY(-1px);
+}
+.welcome-chip:active {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+

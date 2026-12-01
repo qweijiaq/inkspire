@@ -1,7 +1,7 @@
-/** 极简 IndexedDB 封装：docs / settings / assets 三个 store */
+/** 极简 IndexedDB 封装：docs / settings / assets / meta / trash */
 
 const DB_NAME = 'inkspire'
-const DB_VERSION = 2
+const DB_VERSION = 3
 
 let dbPromise: Promise<IDBDatabase> | null = null
 
@@ -15,6 +15,7 @@ function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains('settings')) db.createObjectStore('settings')
       if (!db.objectStoreNames.contains('assets')) db.createObjectStore('assets')
       if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'path' })
+      if (!db.objectStoreNames.contains('trash')) db.createObjectStore('trash', { keyPath: 'id' })
     }
     req.onsuccess = () => resolve(req.result)
     req.onerror = () => reject(req.error)

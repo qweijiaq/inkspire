@@ -33,6 +33,36 @@ const SCORE_LABEL: Record<string, string> = {
 }
 
 const DROP_EXT = /\.(md|markdown|txt|html?|docx|pdf|epub|zip)$/i
+
+/**
+ * 导入失败后给一句能照着做的建议：解析库抛出的原文往往只有技术细节，
+ * 用户更需要知道「改哪个文件/换哪种格式」才能让这次导入过去。
+ */
+function failAdvice(error?: string) {
+  const text = (error ?? '').toLowerCase()
+  // 加密/口令：pdf.js 的 PasswordException 与各解析器的 decrypt 提示
+  if (/password|encrypt|加密|口令|密码/.test(text)) {
+    return '这个文件带密码保护：先在阅读器里输入密码另存一份（或去掉密码）再导入。'
+  }
+  // 编码问题：解码失败或大量替换字符
+  if (/utf-?8|decode|encoding|编码|\ufffd/.test(text)) {
+    return '字符编码不是 UTF-8：用编辑器「另存为 UTF-8」存成 .md 或 .txt 后再导入。'
+  }
+  // 体积：内存/范围错误，以及各解析器的超大提示
+  if (/rangeerror|out of memory|heap|too large|体积|超过|过大/.test(text)) {
+    return '文件太大：先按章节拆成几个小文件，或把正文导出成 Markdown 再导入。'
+  }
+  if (/扫描件|ocr|文本层/.test(text)) {
+    return '这个 PDF 是扫描件：先用 OCR 工具（系统预览或截图识字）转成文本，再导入转换后的文件。'
+  }
+  if (/zip|压缩包|解压/.test(text)) {
+    return '压缩包读不动：确认它没损坏、没有嵌套压缩包，或解压后把里面的文档直接拖进来。'
+  }
+  if (/epub/.test(text)) {
+    return 'EPUB 结构不完整：换成阅读器导出的 EPUB，或先导出成 Markdown 再导入。'
+  }
+  return '可以先把这个文件导出成 Markdown 再导入；如果还是失败，把原文件和这条报错一起反馈给我们。'
+}
 const SKIP_DIR = new Set(['node_modules', '.git', '.obsidian', '__MACOSX'])
 
 /** 递归读取拖入的目录：排除隐藏文件/隐藏目录与 node_modules 之类的噪音目录 */
@@ -302,6 +332,23 @@ export function ImportModal({ onClose, initialFiles }: { onClose: () => void; in
     }
   }
 
+  // 脚注按当前状态说话：没有文件时不要出现「0 个文件待导入」这种没信息量的句子
+  const readyJobs = jobs.filter((j) => j.status === 'ready')
+  const parsingJobs = jobs.filter((j) => j.status === 'queued' || j.status === 'parsing')
+  const failedJobs = jobs.filter((j) => j.status === 'failed')
+  const splitJob = readyJobs.find((j) => j.mode === 'split')
+  const footText = !jobs.length
+    ? '还没有选择文件 · 支持 .md / .txt / .html / .docx / .pdf / .epub 与 .zip 压缩包'
+    : parsingJobs.length
+      ? `正在解析 ${parsingJobs.length} 个文件…`
+      : readyJobs.length
+        ? [
+            `${readyJobs.length} 个文件待导入`,
+            splitJob ? '章节可在上方逐条取消' : '',
+            failedJobs.length ? `${failedJobs.length} 个失败，点开可以看原因和建议` : '',
+          ].filter(Boolean).join(' · ')
+        : `${failedJobs.length} 个文件没能解析，点开可以看原因和修改建议`
+
   const qualityColor = (v: number) => (v >= 0.85 ? 'var(--mint)' : v >= 0.6 ? 'var(--yellow)' : 'var(--coral)')
   const qualityTextColor = (v: number) => (v >= 0.85 ? 'var(--mint-strong)' : v >= 0.6 ? 'var(--yellow-strong)' : 'var(--coral-strong)')
 
@@ -386,7 +433,10 @@ export function ImportModal({ onClose, initialFiles }: { onClose: () => void; in
           {active?.status === 'failed' && (
             <div className="diag high" style={{ marginTop: 10 }}>
               <span className="sev">失败</span>
-              <span>{active.error}</span>
+              <span>
+                {active.error}
+                <span className="import-advice">{failAdvice(active.error)}</span>
+              </span>
             </div>
           )}
 
@@ -512,7 +562,7 @@ export function ImportModal({ onClose, initialFiles }: { onClose: () => void; in
         </div>
         <div className="modal-foot">
           <span style={{ fontSize: 11, color: 'var(--ink-faint)' }}>
-            {jobs.filter((j) => j.status === 'ready').length} 个文件待导入 · 章节可在上方逐条取消
+            {footText}
           </span>
           <div className="right">
             <button className="tbtn" onClick={onClose}>

@@ -97,6 +97,8 @@ export function Outline({ onJump, onOpenDoc, onClose }: Props) {
   }
 
   const status = STATUS_LINE[state.mood] ?? STATUS_LINE.idle
+  // 没打开文档时用「最近打开」的第一篇兜底，让空态有个能点的下一步
+  const lastDoc = state.recent.map((id) => state.docs.find((d) => d.id === id)).find(Boolean)
 
   return (
     <aside className="outline">
@@ -111,8 +113,18 @@ export function Outline({ onJump, onOpenDoc, onClose }: Props) {
           </button>
         )}
       </div>
-      <div className="outline-list" ref={listRef}>
-        {headings.length === 0 && <div className="empty-hint">{doc ? '还没有标题。写一个 # 标题试试。' : '未打开文档'}</div>}
+      <div className={`outline-list${headings.length === 0 ? ' is-empty' : ''}`} ref={listRef}>
+        {headings.length === 0 && (
+          // 空大纲不再留一大片空白：一行提示 + 一个能点的动作
+          <div className="outline-empty">
+            <span>{doc ? '这篇还没有标题，写一个 # 标题就会出现在这里。' : '还没有打开文档。'}</span>
+            {doc ? (
+              <button type="button" className="tbtn" onClick={() => onJump(0)}>跳到文首</button>
+            ) : (
+              lastDoc && <button type="button" className="tbtn" onClick={() => onOpenDoc(lastDoc.id)}>打开最近文档</button>
+            )}
+          </div>
+        )}
         {headings.map((h, i) => (
           <button
             key={`${h.line}-${i}`}
@@ -133,6 +145,14 @@ export function Outline({ onJump, onOpenDoc, onClose }: Props) {
           <Icon name="sparkles" size={12} />
           {relatedBusy ? '正在找相关…' : '相关笔记'}
         </button>
+        {!doc && lastDoc && (
+          <div className="outline-related-note">
+            打开文档后才能按语义找相关笔记。
+            <button type="button" className="outline-related-item" onClick={() => onOpenDoc(lastDoc.id)}>
+              <span>打开最近文档《{lastDoc.title}》</span>
+            </button>
+          </div>
+        )}
         {relatedNote && <div className="outline-related-note">{relatedNote}</div>}
         {related?.length === 0 && <div className="outline-related-note">没有找到相关笔记</div>}
         {related?.map((item) => (

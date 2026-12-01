@@ -24,7 +24,23 @@ export function VersionsModal({ doc, onClose, onRestored }: { doc: Document; onC
           <button className="close" onClick={onClose} aria-label="关闭版本历史"><Icon name="close" size={16} /></button>
         </div>
         <div className="modal-body">
-          {versions.length === 0 && <div className="empty-hint">还没有历史版本。继续编辑并保存后会在这里生成快照。</div>}
+          {versions.length === 0 && (
+            <div className="empty-hint">
+              还没有历史版本。改几行再按 ⌘S 保存，或者等自动保存，就会生成第一个快照。
+              <div style={{ marginTop: 10 }}>
+                <button
+                  className="tbtn"
+                  type="button"
+                  onClick={() => {
+                    onClose()
+                    window.setTimeout(() => document.querySelector<HTMLElement>('.cm-content')?.focus(), 60)
+                  }}
+                >
+                  回到正文继续写
+                </button>
+              </div>
+            </div>
+          )}
           {versions.map((v) => (
             <div
               key={v.id}

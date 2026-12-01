@@ -109,7 +109,7 @@ export function Pet() {
         />
       )}
       <div className="pet-tag">
-        {petGame.remaining > 0 ? `专注 ${mmss(petGame.remaining)}` : `Lv.${petGame.level} · 连续 ${petGame.game.streak} 天`}
+        {petGame.remaining > 0 ? `专注 ${mmss(petGame.remaining)}` : '点我聊聊天'}
       </div>
     </div>
   )

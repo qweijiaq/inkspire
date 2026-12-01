@@ -1,5 +1,5 @@
 import { idb } from './db'
-import { isTauri, platform, type RustBlock, type VaultFile } from './platform'
+import { isTauri, platform, type RustBlock, type TrashEntry, type VaultFile } from './platform'
 import { PROVIDER_PRESETS } from './providers'
 import { apiKeyFor, defaultEmbeddingModel, presetOf } from './providers'
 import introRaw from '../../docs/initial/项目介绍.md?raw'
@@ -121,6 +121,8 @@ export interface VaultState {
   aiBusy: boolean
   paletteOpen: boolean
   settingsOpen: boolean
+  /** 打开设置时落到哪个分区（AI、数据、关于…），由触发方决定 */
+  settingsSection: string
   importOpen: boolean
   versionsOpen: boolean
   recent: string[]
@@ -311,6 +313,7 @@ export class Vault {
     aiBusy: false,
     paletteOpen: false,
     settingsOpen: false,
+    settingsSection: 'appearance',
     importOpen: false,
     versionsOpen: false,
     recent: [],
@@ -537,7 +540,7 @@ export class Vault {
       }
     }
     list = [...byPath.values()]
-    const seeded = localStorage.getItem('inkspire:seeded') === '1'
+    const seeded = await readSeedFlag()
     if (!list.length) {
       if (!seeded) {
         list = seedDocuments()
@@ -546,7 +549,7 @@ export class Vault {
     } else {
       list = await this.migrateLegacyDocs(list)
     }
-    if (list.length || !seeded) localStorage.setItem('inkspire:seeded', '1')
+    if (list.length || !seeded) await writeSeedFlag()
     list.sort((a, b) => b.updatedAt - a.updatedAt)
     const last = localStorage.getItem('inkspire:lastDoc')
     const active = list.find((d) => d.id === last) ?? list[0]
@@ -613,7 +616,7 @@ export class Vault {
     const files = listing.files
     const metaMap = new Map((metas ?? []).map((m) => [m.path, m]))
     let list: Document[]
-    const seeded = localStorage.getItem('inkspire:seeded') === '1'
+    const seeded = await readSeedFlag()
     if (!files.length) {
       list = seeded ? [] : seedDocuments().map((d) => ({ ...d, id: d.path }))
       for (const d of list) await platform.vaultWrite(d.path, d.content)
@@ -635,7 +638,7 @@ export class Vault {
         }
       }
     }
-    if (list.length || !seeded) localStorage.setItem('inkspire:seeded', '1')
+    if (list.length || !seeded) await writeSeedFlag()
     list.sort((a, b) => b.updatedAt - a.updatedAt)
     const last = localStorage.getItem('inkspire:lastDoc')
     const active = list.find((d) => d.id === last) ?? list[0]
@@ -974,7 +977,12 @@ export class Vault {
         return false
       }
     } else {
-      for (const doc of affected) await idb.del('docs', doc.id)
+      // 浏览器预览没有磁盘回收站，用 IndexedDB 的 trash 表承接，保证「设置 → 数据 → 最近删除」里能找回
+      const deletedAt = Date.now()
+      for (const doc of affected) {
+        await idb.put('trash', { id: doc.id, doc, deletedAt })
+        await idb.del('docs', doc.id)
+      }
     }
     for (const doc of affected) await idb.del('meta', doc.path)
     const remaining = this.state.docs.filter((d) => !affected.some((x) => x.id === d.id))
@@ -993,7 +1001,7 @@ export class Vault {
     })
     this.persistTreeOrder(treeOrder)
     if (activeRemoved) localStorage.setItem('inkspire:lastDoc', remaining[0]?.id ?? '')
-    this.flash(isTauri ? '文件夹已归档到 .trash' : '文件夹已删除', 'success')
+    this.flash(isTauri ? '文件夹已归档到 .trash' : `文件夹已移到最近删除（${affected.length} 篇）`, 'success')
     return true
   }
 
@@ -1609,7 +1617,16 @@ export class Vault {
       this.persistTreeOrder(order)
       const saveErrors = Object.fromEntries(Object.entries(this.state.saveErrors).filter(([key]) => key !== id))
       this.set({ docs: remaining, saveErrors })
-      if (!isTauri) await idb.del('docs', id)
+      if (!isTauri) {
+        // 浏览器预览没有 .trash 目录，用 IndexedDB 的 trash 表保留一份，删除后仍能恢复
+        try {
+          await idb.put('trash', { id: doc.id, doc, deletedAt: Date.now() })
+        } catch (e) {
+          console.warn('[trash] 暂存失败，文档将直接删除', e)
+        }
+        await idb.del('docs', id)
+        await idb.del('meta', doc.path)
+      }
       if (this.state.activeId === id) {
         const next = remaining[0]
         this.set({ activeId: next?.id ?? null })
@@ -1618,6 +1635,144 @@ export class Vault {
     } finally {
       this.removing.delete(id)
     }
+  }
+
+
+  /* ------------------------------ 回收站 ------------------------------ */
+
+  /** 回收站内容：桌面端读 vault/.trash，浏览器端读 IndexedDB 的 trash 表 */
+  async listTrash(): Promise<TrashEntry[]> {
+    if (isTauri) {
+      try {
+        return await platform.vaultTrashList()
+      } catch (e: any) {
+        this.flash(e?.message ?? '读取回收站失败', 'error')
+        return []
+      }
+    }
+    try {
+      const rows = (await idb.getAll<{ id: string; doc: Document; deletedAt: number }>('trash')) ?? []
+      return rows
+        .filter((r) => r && r.doc)
+        .map((r) => ({
+          key: r.id,
+          original: r.doc.path,
+          name: r.doc.path.split('/').pop() ?? r.doc.title,
+          deletedAt: r.deletedAt || r.doc.updatedAt,
+          size: new TextEncoder().encode(r.doc.content).length,
+        }))
+        .sort((a, b) => b.deletedAt - a.deletedAt)
+    } catch (e: any) {
+      this.flash(`读取回收站失败：${e?.message ?? e}`, 'error')
+      return []
+    }
+  }
+
+  /** 从回收站恢复一条；浏览器端重名时自动加 ` 2` 后缀，不覆盖现存文档 */
+  async restoreTrash(key: string): Promise<string | null> {
+    try {
+      if (isTauri) {
+        const restored = await platform.vaultTrashRestore(key)
+        const res = await this.refreshFromDisk()
+        this.flash(`已恢复到 ${restored}${res.added ? '' : '（同名文件已存在，已自动改名）'}`, 'success')
+        return restored
+      }
+      const rec = await idb.get<{ id: string; doc: Document; deletedAt: number }>('trash', key)
+      if (!rec?.doc) {
+        this.flash('回收站里已经没有这条记录', 'error')
+        return null
+      }
+      const taken = new Set(this.state.docs.map((d) => d.path))
+      let path = rec.doc.path
+      let n = 2
+      while (taken.has(path)) {
+        const base = rec.doc.path.replace(/\.md$/i, '')
+        path = `${base} ${n}.md`
+        n += 1
+      }
+      const doc: Document = {
+        ...rec.doc,
+        id: path === rec.doc.path ? rec.doc.id : uid(),
+        path,
+        title: deriveTitle(rec.doc.content, path),
+        updatedAt: Date.now(),
+      }
+      await idb.put('docs', doc)
+      await idb.del('trash', key)
+      this.persistMeta(doc)
+      this.set({ docs: [doc, ...this.state.docs] })
+      this.flash(`已恢复《${doc.title}》`, 'success')
+      return path
+    } catch (e: any) {
+      this.flash(`恢复失败：${e?.message ?? e}`, 'error')
+      return null
+    }
+  }
+
+  /** 永久删除一条 */
+  async purgeTrash(key: string): Promise<boolean> {
+    try {
+      if (isTauri) await platform.vaultTrashPurge(key)
+      else await idb.del('trash', key)
+      return true
+    } catch (e: any) {
+      this.flash(`删除失败：${e?.message ?? e}`, 'error')
+      return false
+    }
+  }
+
+  /** 清空回收站，返回删除条数 */
+  async emptyTrash(): Promise<number> {
+    try {
+      if (isTauri) {
+        const n = await platform.vaultTrashEmpty()
+        this.flash(n ? `已清空回收站（${n} 项）` : '回收站已经是空的', 'info')
+        return n
+      }
+      const rows = (await idb.getAll<{ id: string }>('trash')) ?? []
+      await idb.clear('trash')
+      this.flash(rows.length ? `已清空回收站（${rows.length} 项）` : '回收站已经是空的', 'info')
+      return rows.length
+    } catch (e: any) {
+      this.flash(`清空失败：${e?.message ?? e}`, 'error')
+      return 0
+    }
+  }
+
+  /* ---------------------- 首次使用的入门文档 ---------------------- */
+
+  /** 重新生成入门文档：只补齐缺失的三篇，不动用户已有内容 */
+  async restoreSeedDocs(): Promise<number> {
+    const taken = new Set(this.state.docs.map((d) => d.path))
+    const fresh: Document[] = []
+    for (const seed of seedDocuments()) {
+      let path = seed.path
+      let n = 2
+      while (taken.has(path)) {
+        const base = seed.path.replace(/\.md$/i, '')
+        path = `${base} ${n}.md`
+        n += 1
+      }
+      taken.add(path)
+      const { fm } = parseFrontMatter(seed.content)
+      const doc: Document = {
+        ...seed,
+        id: uid(),
+        path,
+        title: deriveTitle(seed.content, path),
+        frontMatter: fm,
+        updatedAt: Date.now(),
+        versions: [],
+        favorite: false,
+      }
+      if (isTauri) await platform.vaultWrite(doc.path, doc.content)
+      else await idb.put('docs', doc)
+      this.persistMeta(doc)
+      fresh.push(doc)
+    }
+    if (fresh.length) this.set({ docs: [...fresh, ...this.state.docs], activeId: fresh[0].id })
+    this.flash(fresh.length ? `已补齐 ${fresh.length} 篇入门文档` : '入门文档都在，无需补齐', 'success')
+    return fresh.length
   }
 
   async restoreVersion(docId: string, versionId: string) {
@@ -1663,8 +1818,13 @@ export class Vault {
     this.set({ searchQuery: q })
   }
 
-  setModal(patch: Partial<Pick<VaultState, 'paletteOpen' | 'settingsOpen' | 'importOpen' | 'versionsOpen'>>) {
+  setModal(patch: Partial<Pick<VaultState, 'paletteOpen' | 'settingsOpen' | 'settingsSection' | 'importOpen' | 'versionsOpen'>>) {
     this.set(patch)
+  }
+
+  /** 打开设置并直接落到指定分区：AI 未配置等提示必须把用户送到能改的那一页 */
+  openSettings(section: string) {
+    this.set({ settingsOpen: true, settingsSection: section })
   }
 
   setAiBusy(v: boolean) {
@@ -1963,7 +2123,7 @@ export class Vault {
       }
     }
     writeTreeOrder(treeOrder)
-    localStorage.setItem('inkspire:seeded', '1')
+    void writeSeedFlag()
     this.discardPending = true
     this.set({
       docs: sorted,
@@ -2035,8 +2195,33 @@ function makeInitialDoc(spec: { path: string; title: string; raw: string }): Doc
   }
 }
 
+/** 入门文档的初始字数：用于从「墨墨陪你写了多少字」里扣掉种子内容，只算用户自己写的增量 */
+export const SEED_WORD_BASELINE: Record<string, number> = Object.fromEntries(
+  INITIAL_DOCS.map((spec) => [spec.path, countWords(spec.raw)]),
+)
+
 function seedDocuments(): Document[] {
   return INITIAL_DOCS.map(makeInitialDoc)
+}
+
+/** 是否已经播过入门文档：优先读 IndexedDB，localStorage 只作为旧版本迁移来源 */
+async function readSeedFlag(): Promise<boolean> {
+  try {
+    const row = await idb.get<{ path: string }>('meta', '__seeded')
+    if (row) return true
+  } catch {
+    /* IndexedDB 不可用时退回 localStorage */
+  }
+  return localStorage.getItem('inkspire:seeded') === '1'
+}
+
+async function writeSeedFlag(): Promise<void> {
+  localStorage.setItem('inkspire:seeded', '1')
+  try {
+    await idb.put('meta', { path: '__seeded', at: Date.now() })
+  } catch {
+    /* 存不进去也不影响本次运行 */
+  }
 }
 
 

@@ -32,6 +32,20 @@ export interface VaultInfo {
   files: number
 }
 
+/** 回收站条目：桌面端来自 vault/.trash，浏览器端来自 IndexedDB 的 trash 表 */
+export interface TrashEntry {
+  /** 恢复/删除时用的键：桌面端是 .trash 内的相对路径，浏览器端是记录 id */
+  key: string
+  /** 原文件在 vault 内的相对路径（浏览器端为文档 path） */
+  original: string
+  /** 展示名（文件名，含扩展名） */
+  name: string
+  /** 删除时间（毫秒时间戳） */
+  deletedAt: number
+  /** 字节数，未知为 0 */
+  size: number
+}
+
 export interface RustBlock {
   kind: string
   level: number
@@ -151,6 +165,30 @@ export const platform = {
   async vaultDeleteDir(path: string): Promise<void> {
     if (!isTauri) return
     await invoke('vault_delete_dir', { path })
+  },
+
+  /** 列出回收站（桌面端读 vault/.trash/docs 与 vault/.trash/folders） */
+  async vaultTrashList(): Promise<TrashEntry[]> {
+    if (!isTauri) return []
+    return invoke<TrashEntry[]>('vault_trash_list')
+  },
+
+  /** 从回收站恢复到原相对路径；返回最终落盘路径（重名会自动加后缀） */
+  async vaultTrashRestore(key: string): Promise<string> {
+    if (!isTauri) return key
+    return invoke<string>('vault_trash_restore', { key })
+  },
+
+  /** 永久删除回收站里的一条 */
+  async vaultTrashPurge(key: string): Promise<void> {
+    if (!isTauri) return
+    await invoke('vault_trash_purge', { key })
+  },
+
+  /** 清空回收站 */
+  async vaultTrashEmpty(): Promise<number> {
+    if (!isTauri) return 0
+    return invoke<number>('vault_trash_empty')
   },
 
   async revealVault(): Promise<void> {

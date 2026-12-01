@@ -187,7 +187,7 @@ export function PetWindow() {
       {petGame.remaining > 0 ? (
         <div className="pet-stats">专注 {Math.floor(petGame.remaining / 60000)}:{String(Math.ceil(petGame.remaining / 1000) % 60).padStart(2, '0')}</div>
       ) : stats != null ? (
-        <div className="pet-stats">今天 {stats.toLocaleString()} 字 · Lv.{petGame.level}</div>
+        <div className="pet-stats">今天 {stats.toLocaleString()} 字</div>
       ) : (
         <div className="pet-tag">右键互动 · 双击叫主窗</div>
       )}

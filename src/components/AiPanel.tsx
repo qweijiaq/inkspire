@@ -4,8 +4,7 @@ import { Momo } from './Momo'
 import { Icon } from './ui/Icon'
 import { confirmDialog } from '../lib/dialog'
 import { buildMessages, streamChat } from '../lib/ai'
-import { apiKeyFor, needsApiKey } from '../lib/providers'
-import { isLocalProvider } from '../lib/providers'
+import { apiKeyFor, isLocalProvider, needsApiKey, providerLabel } from '../lib/providers'
 import { extractHeadings, parseFrontMatter } from '../lib/md'
 import type { ContextSource } from '../types'
 import { AiActions } from './AiActions'
@@ -39,6 +38,68 @@ function loadChat(): Msg[] {
   }
 }
 
+/** AI 三态状态条（未启用 / 缺 Key / 隐私冲突）：入口常驻，不再等用户发问才闪错。 */
+function AiGateBar({ gate, provider }: { gate: 'disabled' | 'key' | 'privacy'; provider: string }) {
+  const openAiSettings = () => vault.openSettings('ai')
+  const barStyle = {
+    display: 'flex',
+    flexDirection: 'column' as const,
+    gap: 6,
+    margin: '0 4px 6px',
+    padding: '7px 9px',
+    border: '1.5px solid var(--line-soft)',
+    borderRadius: 10,
+    background: 'var(--paper-2)',
+    fontSize: 11.5,
+    lineHeight: 1.55,
+    color: 'var(--ink-soft)',
+  }
+  const btnStyle = {
+    height: 26,
+    padding: '0 10px',
+    borderRadius: 999,
+    border: '1.5px solid var(--brand)',
+    background: 'var(--brand-soft)',
+    color: 'var(--brand)',
+    fontSize: 11,
+    fontWeight: 800,
+    cursor: 'pointer',
+  }
+  if (gate === 'disabled') {
+    return (
+      <button
+        type="button"
+        onClick={openAiSettings}
+        style={{ ...barStyle, flexDirection: 'row', alignItems: 'center', textAlign: 'left', cursor: 'pointer', width: 'calc(100% - 8px)' }}
+      >
+        <Icon name="sparkles" size={14} />
+        <span style={{ flex: 1, fontWeight: 800, color: 'var(--ink)' }}>AI 还没启用，点这里去开启</span>
+        <Icon name="chevronRight" size={14} />
+      </button>
+    )
+  }
+  return (
+    <div style={barStyle} role="status">
+      <div style={{ display: 'flex', gap: 6, alignItems: 'flex-start' }}>
+        <Icon name={gate === 'key' ? 'settings' : 'lock'} size={13} />
+        <span style={{ flex: 1, fontWeight: 700 }}>
+          {gate === 'key' ? `${providerLabel(provider)} 还没填 API Key` : '隐私模式已开启，AI 请求会被拦下'}
+        </span>
+      </div>
+      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+        {gate === 'key' ? (
+          <button type="button" style={btnStyle} onClick={openAiSettings}>去填写</button>
+        ) : (
+          <>
+            <button type="button" style={btnStyle} onClick={openAiSettings}>切换本地模型</button>
+            <button type="button" style={btnStyle} onClick={openAiSettings}>关闭隐私模式</button>
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
 export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
   onInsert: (text: string) => void
   onOpenDoc: (id: string, line?: number) => void
@@ -54,10 +115,21 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
   const [related, setRelated] = useState<ContextSource[]>([])
   const [retrieval, setRetrieval] = useState<{ mode: 'semantic' | 'keyword'; note?: string } | null>(null)
   const [actionsOpen, setActionsOpen] = useState(false)
+  const [error, setError] = useState('')
   const listRef = useRef<HTMLDivElement | null>(null)
   const deltaBuf = useRef('')
   const deltaRaf = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
+
+  // 三态状态条：未启用 / 缺 Key / 隐私模式冲突；都可用时为 null，不占位置
+  const aiSettings = state.settings.ai
+  const gate: 'disabled' | 'key' | 'privacy' | null = !aiSettings.enabled
+    ? 'disabled'
+    : state.settings.privacyLocalOnly && !isLocalProvider(aiSettings.provider)
+      ? 'privacy'
+      : needsApiKey(aiSettings.provider) && !apiKeyFor(aiSettings)
+        ? 'key'
+        : null
 
   const headings = useMemo(() => (doc ? extractHeadings(doc.content).map((h) => h.text) : []), [doc?.content])
 
@@ -135,7 +207,12 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
   }, [doc?.id, getSelection])
 
   const ask = async (question: string) => {
-    if (!doc || !question.trim() || busy) return
+    if (!doc) {
+      setError('先打开一篇文档，再让墨墨读着写。')
+      vault.flash('先打开一篇文档', 'info')
+      return
+    }
+    if (!question.trim() || busy) return
     const picked = (() => {
       try {
         return getSelection().text.trim()
@@ -145,24 +222,19 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
     })()
     setSelection(picked)
     const ai = state.settings.ai
-    if (!ai.enabled) {
-      vault.flash('先在设置里启用 AI', 'error')
-      vault.setModal({ settingsOpen: true })
-      return
-    }
-    if (state.settings.privacyLocalOnly && !isLocalProvider(ai.provider)) {
-      vault.flash('隐私模式已开启：请切换到本地 Ollama / LM Studio，或关闭隐私模式', 'error')
-      vault.setModal({ settingsOpen: true })
+    // 兜底校验：正常情况状态条已经拦住，这里只负责把人送到设置页，不再「点了才闪错」
+    if (gate === 'disabled' || gate === 'privacy') {
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai)) {
       const loaded = await vault.ensureProviderKey(ai.provider)
       if (!loaded) {
-        vault.flash('这个服务商还没有配置 API Key', 'error')
-        vault.setModal({ settingsOpen: true })
+        vault.openSettings('ai')
         return
       }
     }
+    setError('')
     const budget = ai.contextChars || 6000
     if (!vault.checkAiBudget(budget + 400)) return
     abortRef.current?.abort()
@@ -221,8 +293,12 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
       setMessages((prev) => prev.map((m) => (m.id === answerId ? { ...m, streaming: false } : m)))
     } catch (e: any) {
       if (e?.name !== 'AbortError') {
+        const text = e?.message ?? String(e)
+        // 2.4 秒的 toast 一闪就没，抽屉里再留一条可关闭的最近错误
+        setError(`AI 请求失败：${text}`)
+        vault.flash('AI 请求失败，原因见抽屉里的提示', 'error')
         setMessages((prev) =>
-          prev.map((m) => (m.id === answerId ? { ...m, streaming: false, error: e?.message ?? String(e) } : m)),
+          prev.map((m) => (m.id === answerId ? { ...m, streaming: false, error: text } : m)),
         )
       } else {
         setMessages((prev) => prev.map((m) => (m.id === answerId ? { ...m, streaming: false } : m)))
@@ -242,7 +318,7 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
       <div className="ai-panel-head">
         <Momo mood={busy ? 'thinking' : 'happy'} className="momo-mini" />
         <span>问墨墨</span>
-        <button className="ai-actions-entry" onClick={() => setActionsOpen(true)} data-tip="打开 AI 动作库">
+        <button className="ai-actions-entry" onClick={() => setActionsOpen(true)} data-tip={`完整动作库，按写作 / 结构 / 知识 / 代码 / 工作分类`}>
           动作库 · {AI_ACTION_COUNT}
         </button>
         <button
@@ -266,6 +342,8 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
           </button>
         )}
       </div>
+
+      {gate && <AiGateBar gate={gate} provider={aiSettings.provider} />}
 
       <div className="ai-panel-list" ref={listRef}>
         {retrieval && (
@@ -323,7 +401,7 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
 
       <div className="ai-quick">
         {QUICK.map((q) => (
-          <button key={q} onClick={() => void ask(q)} disabled={busy || !doc}>
+          <button key={q} onClick={() => void ask(q)} disabled={busy || !doc || !!gate}>
             {q}
           </button>
         ))}
@@ -334,9 +412,26 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
           onClose={() => setActionsOpen(false)}
           onRun={(action: AiAction) => {
             setActionsOpen(false)
+            // 没有文档时编辑器没挂载，dispatch 会石沉大海，这里直接说清楚
+            if (!doc) {
+              vault.flash('先打开一篇文档', 'info')
+              return
+            }
             window.dispatchEvent(new CustomEvent('inkspire:ai', { detail: { mode: 'custom', instruction: action.prompt } }))
           }}
         />
+      )}
+
+      {error && (
+        <div
+          role="alert"
+          style={{ display: 'flex', alignItems: 'flex-start', gap: 6, margin: '0 4px 2px', padding: '6px 9px', borderRadius: 9, border: '1.5px solid var(--coral-strong)', background: 'var(--coral-soft)', color: 'var(--coral-strong)', fontSize: 11.5, lineHeight: 1.55 }}
+        >
+          <span style={{ flex: 1 }}>{error}</span>
+          <button type="button" onClick={() => setError('')} aria-label="关闭这条提示" style={{ flex: '0 0 auto', display: 'inline-flex', color: 'inherit', opacity: 0.75 }}>
+            <Icon name="close" size={12} />
+          </button>
+        </div>
       )}
 
       <div className="ai-panel-input">
@@ -348,8 +443,19 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
         )}
         <textarea
           value={input}
+          disabled={!doc || gate === 'disabled'}
           onChange={(e) => setInput(e.target.value)}
-          placeholder={doc ? `问问《${doc.title}》…` : '先打开一篇文档'}
+          placeholder={
+            !doc
+              ? '先打开一篇文档'
+              : gate === 'disabled'
+                ? 'AI 还没启用，先点上方状态条开启'
+                : gate === 'key'
+                  ? '先在上方填入 API Key'
+                  : gate === 'privacy'
+                    ? '先切换本地模型或关闭隐私模式'
+                    : `问问《${doc.title}》…`
+          }
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
               e.preventDefault()
@@ -357,7 +463,7 @@ export function AiPanel({ onInsert, onOpenDoc, getSelection, onClose }: {
             }
           }}
         />
-        <button className="tbtn primary" disabled={busy || !input.trim()} onClick={() => void ask(input)}>
+        <button className="tbtn primary" disabled={busy || !input.trim() || !doc || gate === 'disabled'} onClick={() => void ask(input)}>
           {busy ? '…' : '发送'}
         </button>
       </div>

@@ -1,4 +1,4 @@
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { Fragment, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Compartment, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state'
 import { EditorView, keymap, drawSelection, placeholder, Decoration, ViewPlugin, WidgetType, type DecorationSet } from '@codemirror/view'
@@ -234,21 +234,21 @@ const MODE_LABEL: Record<string, string> = {
   'polish-headings': '小标题',
 }
 
-const AI_MENU: { icon: IconName; label: string; mode: string; instruction?: string }[] = [
-  { icon: 'edit', label: '接着写（⌘J）', mode: 'continue' },
-  { icon: 'wand', label: '润色选区', mode: 'rewrite' },
-  { icon: 'sparkles', label: '全文润色排版', mode: 'polish-doc' },
-  { icon: 'scissors', label: '精简选区', mode: 'rewrite', instruction: '压缩到原文的一半长度，保留全部关键信息' },
-  { icon: 'pin', label: '总结本文', mode: 'summarize' },
-  { icon: 'globe', label: '翻译', mode: 'translate' },
-  { icon: 'compass', label: '解释选段', mode: 'custom', instruction: '用简洁的中文解释选中的文字，指出可能的歧义或问题。' },
-  { icon: 'listCheck', label: '提取待办', mode: 'custom', instruction: '从选中的内容里提取行动项，输出 Markdown 任务列表（- [ ] ）。' },
-  { icon: 'sparkles', label: '生成小标题', mode: 'polish-headings' },
-  { icon: 'compass', label: '生成图解', mode: 'figure' },
-  { icon: 'book', label: '整篇配图', mode: 'figure-plan' },
-  { icon: 'image', label: '生成封面图', mode: 'cover' },
-  { icon: 'history', label: '撤销上次 AI 写入', mode: 'undo-ai' },
-  { icon: 'history', label: 'AI 操作日志', mode: 'ai-log' },
+const AI_MENU: { icon: IconName; label: string; mode: string; instruction?: string; group: string }[] = [
+  { icon: 'edit', label: '接着写（⌘J）', mode: 'continue', group: '写作' },
+  { icon: 'wand', label: '润色选区', mode: 'rewrite', group: '写作' },
+  { icon: 'scissors', label: '精简选区', mode: 'rewrite', instruction: '压缩到原文的一半长度，保留全部关键信息', group: '写作' },
+  { icon: 'compass', label: '解释选段', mode: 'custom', instruction: '用简洁的中文解释选中的文字，指出可能的歧义或问题。', group: '写作' },
+  { icon: 'listCheck', label: '提取待办', mode: 'custom', instruction: '从选中的内容里提取行动项，输出 Markdown 任务列表（- [ ] ）。', group: '写作' },
+  { icon: 'pin', label: '总结本文', mode: 'summarize', group: '整篇' },
+  { icon: 'globe', label: '翻译', mode: 'translate', group: '整篇' },
+  { icon: 'sparkles', label: '全文润色排版', mode: 'polish-doc', group: '整篇' },
+  { icon: 'sparkles', label: '生成小标题', mode: 'polish-headings', group: '整篇' },
+  { icon: 'compass', label: '生成图解', mode: 'figure', group: '图解与配图' },
+  { icon: 'book', label: '整篇配图', mode: 'figure-plan', group: '图解与配图' },
+  { icon: 'image', label: '生成封面图', mode: 'cover', group: '图解与配图' },
+  { icon: 'history', label: '撤销上次 AI 写入', mode: 'undo-ai', group: '记录' },
+  { icon: 'history', label: 'AI 操作日志', mode: 'ai-log', group: '记录' },
 ]
 
 type SlashItem = {
@@ -745,20 +745,43 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     if (import.meta.env.DEV) (window as any).__cmView = view
     // Front Matter 在阅读态收起；初始光标不能停在隐藏的元数据里。
     const fmInfo = parseFrontMatter(initial)
-    if (fmInfo.bodyLineOffset > 0) {
-      const targetLine = Math.min(view.state.doc.lines, fmInfo.bodyLineOffset + 1)
-      const target = view.state.doc.line(targetLine).from
-      view.dispatch({ selection: { anchor: target } })
+    const bodyLineNo = Math.min(view.state.doc.lines, fmInfo.bodyLineOffset + 1)
+    const bodyLine = view.state.doc.line(bodyLineNo)
+    if (/^#\s+未命名/.test(bodyLine.text)) {
+      // 新建文档：整段标题文字选中。直接打字就是改标题，不会插到「# 」之前
+      const from = bodyLine.from + 2
+      view.dispatch({ selection: { anchor: from, head: Math.max(from, bodyLine.to) } })
+    } else {
+      // 已有文档：落到正文第一个标题行末尾；没有标题就落到第一个非空行末尾，别停在 pos 0
+      let landing = bodyLine
+      let matched = /^#{1,6}\s/.test(bodyLine.text)
+      for (let n = bodyLineNo; n <= view.state.doc.lines && !matched; n += 1) {
+        const row = view.state.doc.line(n)
+        if (/^#{1,6}\s/.test(row.text)) {
+          landing = row
+          matched = true
+        }
+      }
+      if (!matched) {
+        for (let n = bodyLineNo; n <= view.state.doc.lines; n += 1) {
+          const row = view.state.doc.line(n)
+          if (row.text.trim()) {
+            landing = row
+            break
+          }
+        }
+      }
+      view.dispatch({ selection: { anchor: landing.to } })
     }
     lastSaved.current = doc.content
     setSavedAt(doc.updatedAt)
     setEmpty(isBlankBody(initial))
     dirtyRef.current = false
     setDirty(false)
-    const lines = doc.content.split('\n').length
-    const initialLine = fmInfo.bodyLineOffset > 0 ? Math.min(view.state.doc.lines, fmInfo.bodyLineOffset + 1) : 1
-    setCursor({ line: initialLine, col: 1, chars: doc.content.length })
-    void lines
+    // 状态栏行号列号跟着真实光标走，不再写死成「行 N，列 1」
+    const headPos = view.state.selection.main.head
+    const headLine = view.state.doc.lineAt(headPos)
+    setCursor({ line: headLine.number, col: headPos - headLine.from + 1, chars: view.state.doc.length })
     const onPointerDown = () => {
       selectingRef.current = true
       lastSelKey.current = ''
@@ -1029,19 +1052,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const ai = settings.ai
     if (!ai.enabled) {
       vault.flash('先在设置里启用 AI 并填写接口信息', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (settings.privacyLocalOnly && !isLocalProvider(ai.provider)) {
       vault.flash('隐私模式已开启：请切换到本地 Ollama / LM Studio，或关闭隐私模式', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai)) {
       const loaded = await vault.ensureProviderKey(ai.provider)
       if (!loaded) {
         vault.flash(`缺少 ${ai.provider} 的 API Key，请到设置里填写`, 'error')
-        vault.setModal({ settingsOpen: true })
+        vault.openSettings('ai')
         return
       }
     }
@@ -1165,19 +1188,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const ai = settings.ai
     if (!ai.enabled) {
       vault.flash('先在设置里启用 AI 并填写接口信息', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (settings.privacyLocalOnly && !isLocalProvider(ai.provider)) {
       vault.flash('隐私模式已开启：请切换到本地 Ollama / LM Studio，或关闭隐私模式', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai)) {
       const loaded = await vault.ensureProviderKey(ai.provider)
       if (!loaded) {
         vault.flash(`缺少 ${ai.provider} 的 API Key，请到设置里填写`, 'error')
-        vault.setModal({ settingsOpen: true })
+        vault.openSettings('ai')
         return
       }
     }
@@ -1290,19 +1313,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const ai = settings.ai
     if (!ai.enabled) {
       vault.flash('先在设置里启用 AI', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (settings.privacyLocalOnly && !isLocalProvider(ai.provider)) {
       vault.flash('隐私模式已开启：请切换到本地 Ollama / LM Studio，或关闭隐私模式', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai)) {
       const loaded = await vault.ensureProviderKey(ai.provider)
       if (!loaded) {
         vault.flash(`缺少 ${ai.provider} 的 API Key，请到设置里填写`, 'error')
-        vault.setModal({ settingsOpen: true })
+        vault.openSettings('ai')
         return
       }
     }
@@ -1368,19 +1391,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const ai = settings.ai
     if (!ai.enabled) {
       vault.flash('先在设置里启用 AI', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (settings.privacyLocalOnly && !isLocalProvider(ai.provider)) {
       vault.flash('隐私模式已开启：请切换到本地 Ollama / LM Studio，或关闭隐私模式', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai)) {
       const loaded = await vault.ensureProviderKey(ai.provider)
       if (!loaded) {
         vault.flash(`缺少 ${ai.provider} 的 API Key，请到设置里填写`, 'error')
-        vault.setModal({ settingsOpen: true })
+        vault.openSettings('ai')
         return
       }
     }
@@ -1541,19 +1564,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const ai = settings.ai
     if (!ai.enabled) {
       vault.flash('先在设置里启用 AI', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (settings.privacyLocalOnly && !isLocalProvider(ai.provider)) {
       vault.flash('隐私模式已开启：请切换到本地 Ollama / LM Studio，或关闭隐私模式', 'error')
-      vault.setModal({ settingsOpen: true })
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai)) {
       const loaded = await vault.ensureProviderKey(ai.provider)
       if (!loaded) {
         vault.flash(`缺少 ${ai.provider} 的 API Key，请到设置里填写`, 'error')
-        vault.setModal({ settingsOpen: true })
+        vault.openSettings('ai')
         return
       }
     }
@@ -1590,10 +1613,12 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     }
     if (!ai.enabled) {
       vault.flash('先在设置里启用 AI', 'error')
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai) && !(await vault.ensureProviderKey(ai.provider))) {
       vault.flash('缺少 API Key，请到设置里填写', 'error')
+      vault.openSettings('ai')
       return
     }
     const edit = coverEditPrompt.trim()
@@ -1687,12 +1712,14 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     const ai = vault.state.settings.ai
     if (!ai.enabled) {
       vault.flash('先在设置里启用 AI', 'error')
+      vault.openSettings('ai')
       return
     }
     if (needsApiKey(ai.provider) && !apiKeyFor(ai)) {
       const loaded = await vault.ensureProviderKey(ai.provider)
       if (!loaded) {
         vault.flash('还没有配置 API Key', 'error')
+        vault.openSettings('ai')
         return
       }
     }
@@ -2116,11 +2143,18 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
             items[next]?.focus()
           }}
         >
-          {AI_MENU.map((item) => (
-            <button key={item.label} type="button" role="menuitem" onClick={() => (item.mode === 'figure' ? runFigure() : item.mode === 'figure-plan' ? runDocumentPlan() : item.mode === 'cover' ? runCover() : item.mode === 'polish-doc' ? void runDocPolish() : item.mode === 'undo-ai' ? void undoAi() : item.mode === 'ai-log' ? window.dispatchEvent(new Event('inkspire:ai-log')) : void runAI(item.mode, item.instruction))}>
-              <Icon name={item.icon} size={15} />
-              <span>{item.label}</span>
-            </button>
+          {AI_MENU.map((item, i) => (
+            <Fragment key={item.label}>
+              {AI_MENU[i - 1]?.group !== item.group && (
+                <div className="ai-menu-group" style={{ padding: '6px 10px 2px', fontSize: 11, fontWeight: 700, letterSpacing: '.04em', color: 'var(--ink-faint)' }}>
+                  {item.group}
+                </div>
+              )}
+              <button type="button" role="menuitem" onClick={() => (item.mode === 'figure' ? runFigure() : item.mode === 'figure-plan' ? runDocumentPlan() : item.mode === 'cover' ? runCover() : item.mode === 'polish-doc' ? void runDocPolish() : item.mode === 'undo-ai' ? void undoAi() : item.mode === 'ai-log' ? window.dispatchEvent(new Event('inkspire:ai-log')) : void runAI(item.mode, item.instruction))}>
+                <Icon name={item.icon} size={15} />
+                <span>{item.label}</span>
+              </button>
+            </Fragment>
           ))}
           <div className="sep" />
           <div style={{ display: 'flex', gap: 6, padding: '4px 4px 2px' }}>
@@ -2148,6 +2182,19 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
               发送
             </button>
           </div>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setAiMenu(false)
+              window.dispatchEvent(new Event('inkspire:ai-actions'))
+            }}
+            style={{ justifyContent: 'space-between', color: 'var(--ink-soft)' }}
+            data-tip="打开 50 个预设动作（写故事、拆结构、做卡片…）"
+          >
+            <span>打开完整动作库（50）</span>
+            <Icon name="arrowRight" size={14} />
+          </button>
         </div>
       )}
 

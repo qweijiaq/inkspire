@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { vault, useVault } from '../store'
 import { Momo } from './Momo'
 import { clearAICache, listModels, testConnection } from '../lib/ai'
@@ -9,10 +9,20 @@ import { NumberField } from './ui/NumberField'
 import { SuggestionInput } from './ui/SuggestionInput'
 import { confirmDialog } from '../lib/dialog'
 import { isTauri, platform } from '../lib/platform'
+import type { TrashEntry } from '../lib/platform'
 import type { AppSettings, AISettings, ProviderId, QiniuSettings } from '../types'
 import { addMemory, removeMemory, useMemories } from '../lib/memories'
 import { useDialogA11y } from './ui/useDialogA11y'
 import { Icon } from './ui/Icon'
+
+const fmtSize = (n: number) =>
+  n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${Math.round(n / 1024)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`
+
+const fmtWhen = (t: number) => {
+  const d = new Date(t)
+  const p = (x: number) => String(x).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
+}
 
 export function SettingsModal({ onClose }: { onClose: () => void }) {
   const state = useVault()
@@ -23,7 +33,9 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [modelsBusy, setModelsBusy] = useState(false)
   const [vaultPath, setVaultPath] = useState(s.vaultPath || state.vaultRoot || '')
   const [memoryText, setMemoryText] = useState('')
-  const [section, setSection] = useState('appearance')
+  const [section, setSection] = useState(state.settingsSection || 'appearance')
+  const [trash, setTrash] = useState<TrashEntry[] | null>(null)
+  const [trashBusy, setTrashBusy] = useState(false)
   const [qiniu, setQiniu] = useState<QiniuSettings>(s.qiniu)
   const [qiniuSecret, setQiniuSecret] = useState('')
   const [qiniuBusy, setQiniuBusy] = useState(false)
@@ -32,6 +44,40 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [modelsError, setModelsError] = useState<string | null>(null)
   const modalRef = useRef<HTMLDivElement | null>(null)
   useDialogA11y(modalRef, onClose)
+
+  useEffect(() => {
+    if (state.settingsSection) setSection(state.settingsSection)
+  }, [state.settingsSection])
+
+  const openDocByTitle = async (title: string) => {
+    const find = () => vault.state.docs.find((d) => d.title === title || d.path === `${title}.md`)
+    let doc = find()
+    if (!doc) {
+      await vault.restoreSeedDocs()
+      doc = find()
+    }
+    if (!doc) {
+      vault.flash(`没有找到《${title}》，可以点下面的「重新生成入门文档」`, 'error')
+      return
+    }
+    onClose()
+    await vault.setActive(doc.id)
+  }
+
+  const refreshTrash = async () => {
+    setTrashBusy(true)
+    try {
+      setTrash(await vault.listTrash())
+    } catch (e: any) {
+      vault.flash(`读取最近删除失败：${e?.message ?? String(e)}`, 'error')
+    } finally {
+      setTrashBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    if (section === 'data') void refreshTrash()
+  }, [section])
 
   const update = (patch: Partial<AppSettings>) => void vault.updateSettings(patch)
   const updateAI = (patch: Partial<AISettings>) => void vault.updateSettings({ ai: patch })
@@ -160,6 +206,7 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               ['memory', '记忆'],
               ['data', '数据'],
               ['qiniu', '七牛云'],
+              ['shortcuts', '快捷键'],
               ['about', '关于'],
             ].map(([id, label]) => (
               <button
@@ -269,6 +316,22 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
 
           <div className={`settings-group${section === 'ai' ? ' on' : ''}`} data-section="ai">
             <h4>AI 接口</h4>
+            <div
+              className="settings-note"
+              style={{
+                marginTop: 0,
+                marginBottom: 10,
+                color: !s.ai.enabled ? 'var(--ink-soft)' : needsApiKey(s.ai.provider) && !apiKeyFor(s.ai) ? 'var(--coral-strong)' : 'var(--ink)',
+              }}
+            >
+              {!s.ai.enabled
+                ? 'AI 现在是关闭的：抽屉、⌘J、动作库都不会发请求。打开下面的开关即可使用。'
+                : needsApiKey(s.ai.provider) && !apiKeyFor(s.ai)
+                  ? `当前服务商 ${preset.label} 还没有 API Key，AI 入口会提示先填写这里。`
+                  : s.ai.provider === 'demo'
+                    ? '当前是演示模式：不需要 API Key，回复是本地示例文本。'
+                    : `已就绪：${preset.label}${s.ai.model ? ` · ${s.ai.model}` : ''}`}
+            </div>
             <div className={`switch${s.ai.enabled ? ' on' : ''}`} {...toggle(s.ai.enabled, () => updateAI({ enabled: !s.ai.enabled }))}>
               <span>启用 AI 功能</span>
               <span className="sw" />
@@ -717,11 +780,187 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 清理 AI 结果缓存
               </button>
             </div>
+            <div className="field" style={{ marginTop: 14 }}>
+              <label>最近删除</label>
+              {trash === null ? (
+                <div className="hint">{trashBusy ? '正在读取最近删除…' : '打开这一页时会读取最近删除。'}</div>
+              ) : trash.length === 0 ? (
+                <div className="hint">最近删除是空的。删掉的文档会先放在这里，可以随时恢复。</div>
+              ) : (
+                <>
+                  <div style={{ border: '1px solid var(--line-soft)', borderRadius: 10, overflow: 'hidden' }}>
+                    {trash.map((t, i) => (
+                      <div
+                        key={t.key}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          padding: '8px 10px',
+                          borderTop: i === 0 ? 'none' : '1px solid var(--line-soft)',
+                          background: 'var(--card)',
+                        }}
+                      >
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, fontSize: 13, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {t.name}
+                          </div>
+                          <div style={{ fontSize: 11, color: 'var(--ink-faint)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {t.original} · {fmtWhen(t.deletedAt)} · {fmtSize(t.size)}
+                          </div>
+                        </div>
+                        <button
+                          className="tbtn"
+                          type="button"
+                          disabled={trashBusy}
+                          onClick={async () => {
+                            const path = await vault.restoreTrash(t.key)
+                            if (path) await refreshTrash()
+                          }}
+                        >
+                          恢复
+                        </button>
+                        <button
+                          className="tbtn"
+                          type="button"
+                          disabled={trashBusy}
+                          onClick={async () => {
+                            const ok = await confirmDialog({
+                              title: '彻底删除',
+                              message: `《${t.name}》将从最近删除里永久移除，这个操作不能撤销。`,
+                              confirmText: '永久删除',
+                              danger: true,
+                            })
+                            if (!ok) return
+                            try {
+                              await vault.purgeTrash(t.key)
+                              await refreshTrash()
+                            } catch (e: any) {
+                              vault.flash(`删除失败：${e?.message ?? String(e)}`, 'error')
+                            }
+                          }}
+                        >
+                          永久删除
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                  <div className="row-flex" style={{ marginTop: 8 }}>
+                    <button className="tbtn" type="button" disabled={trashBusy} onClick={() => void refreshTrash()}>
+                      刷新
+                    </button>
+                    <button
+                      className="tbtn"
+                      type="button"
+                      disabled={trashBusy}
+                      onClick={async () => {
+                        const ok = await confirmDialog({
+                          title: '清空最近删除',
+                          message: `将永久删除 ${trash.length} 项，这个操作不能撤销。`,
+                          confirmText: '全部清空',
+                          danger: true,
+                        })
+                        if (!ok) return
+                        try {
+                          const n = await vault.emptyTrash()
+                          vault.flash(`已清空 ${n} 项`, 'success')
+                          await refreshTrash()
+                        } catch (e: any) {
+                          vault.flash(`清空失败：${e?.message ?? String(e)}`, 'error')
+                        }
+                      }}
+                    >
+                      清空最近删除（{trash.length}）
+                    </button>
+                  </div>
+                </>
+              )}
+              <div className="hint">
+                {isTauri
+                  ? '桌面版会把文件移到 vault/.trash/，恢复后回到原来的位置；重名时自动加序号。'
+                  : '浏览器预览没有磁盘目录，删除的文档存在本机 IndexedDB 的「最近删除」里，清空浏览器数据会一起丢失。'}
+              </div>
+            </div>
             <div className="settings-note">
               {isTauri
                 ? '桌面版：文档以纯 .md 文件保存在你的 vault 目录，收藏与版本快照缓存在本机；恢复备份会直接写回 vault。建议把 vault 交给 Git 或 iCloud 同步。'
                 : '浏览器预览：文档保存在 IndexedDB 中，恢复备份只影响当前浏览器。建议定期导出备份，或使用桌面版把内容落成磁盘上的 .md。'}
             </div>
+          </div>
+
+          <div className={`settings-group${section === 'shortcuts' ? ' on' : ''}`} data-section="shortcuts">
+            <h4>快捷键</h4>
+            {[
+              {
+                title: '全局',
+                rows: [
+                  ['⌘ N', '新建文档'],
+                  ['⌘ ⇧ D', '打开今天的日记'],
+                  ['⌘ K', '命令面板'],
+                  ['⌘ ⇧ F', '全库搜索'],
+                  ['⌘ B', '显示 / 隐藏侧栏'],
+                  ['⌘ \\', '显示 / 隐藏墨墨'],
+                  ['⌘ S', '立即保存'],
+                  ['Esc', '关闭当前弹层 / 退出块编辑'],
+                ],
+              },
+              {
+                title: 'AI',
+                rows: [
+                  ['⌘ J', '对当前文档续写（或问墨墨）'],
+                  ['⌘ ⇧ G', '把选段或全文生成图解'],
+                ],
+              },
+              {
+                title: '编辑器',
+                rows: [
+                  ['/', '插入块：标题、表格、代码、公式…'],
+                  ['⌘ ⇧ T', '插入表格'],
+                  ['⌘ /', '源码视图 ↔ 行内实时预览'],
+                  ['Tab / ⇧ Tab', '缩进 / 反缩进'],
+                  ['⌘ Z / ⌘ ⇧ Z', '撤销 / 重做'],
+                ],
+              },
+            ].map((group) => (
+              <div key={group.title} className="field">
+                <label>{group.title}</label>
+                <div style={{ border: '1px solid var(--line-soft)', borderRadius: 10, overflow: 'hidden' }}>
+                  {group.rows.map(([keys, label], i) => (
+                    <div
+                      key={keys}
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 12,
+                        padding: '7px 10px',
+                        borderTop: i === 0 ? 'none' : '1px solid var(--line-soft)',
+                        background: 'var(--card)',
+                        fontSize: 13,
+                      }}
+                    >
+                      <kbd
+                        style={{
+                          font: 'inherit',
+                          fontSize: 11,
+                          fontWeight: 700,
+                          padding: '2px 7px',
+                          borderRadius: 6,
+                          border: '1px solid var(--line-soft)',
+                          background: 'var(--paper)',
+                          minWidth: 74,
+                          textAlign: 'center',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {keys}
+                      </kbd>
+                      <span>{label}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+            <div className="settings-note">快捷键按当前版本实现列出；Mac 上是 ⌘，Windows / Linux 上对应 Ctrl。</div>
           </div>
 
           <div className={`settings-group${section === 'about' ? ' on' : ''}`} data-section="about">
@@ -732,6 +971,22 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
               技术栈：React + TypeScript + CodeMirror 6（浏览器本地优先；同一套 UI 可套 Tauri 壳成为桌面端）
               <br />
               IP：墨墨 Momo · 数据：全部留在你的设备上
+            </div>
+            <div className="field" style={{ marginTop: 14 }}>
+              <label>入门文档</label>
+              <div className="row-flex">
+                {['项目介绍', '项目使用', 'Markdown 支持'].map((name) => (
+                  <button key={name} className="tbtn" type="button" onClick={() => void openDocByTitle(name)}>
+                    {name}
+                  </button>
+                ))}
+              </div>
+              <div className="hint">三篇说明会随首次启动写入 vault；找不到时可以先补齐，已存在的不会覆盖。</div>
+              <div className="row-flex" style={{ marginTop: 6 }}>
+                <button className="tbtn" type="button" onClick={() => void vault.restoreSeedDocs()}>
+                  重新生成入门文档
+                </button>
+              </div>
             </div>
           </div>
         </div>
