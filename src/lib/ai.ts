@@ -24,6 +24,8 @@ export interface AIContext {
   related?: { title: string; excerpt: string }[]
   /** 用户可见可删的长期记忆（偏好/目标），只作语气与取舍参考 */
   memories?: string[]
+  /** 从本地采纳记录里学到的风格倾向（不上传、不外传），只用于调整表达 */
+  styleHint?: string
   persona?: Persona
   /** 上下文字数预算（粗略按字符计） */
   budget?: number
@@ -83,11 +85,12 @@ export function buildMessages(mode: string, ctx: AIContext, instruction?: string
     sassy: '毒舌但心软：可以轻微吐槽，但不冒犯、不打击人。',
   }
   const personaBlock = ctx.persona ? `\n墨墨语气：${personaMap[ctx.persona]}` : ''
+  const styleBlock = ctx.styleHint ? `\n写作偏好（从作者自己的采纳记录里学的，只用来把握分寸，不是例子）：${ctx.styleHint}` : ''
   const memoryBlock = (ctx.memories ?? []).filter(Boolean).length
     ? `\n用户长期偏好与目标（可见可删，只用于调整表达与取舍，不要当作事实引用）：\n${(ctx.memories ?? []).slice(0, 8).map((m) => `- ${m.slice(0, 160)}`).join('\n')}`
     : ''
   const head = `文档标题：《${ctx.title || '未命名'}》
-${ctx.headings.length ? `已有大纲：${ctx.headings.slice(0, 12).join(' / ')}` : ''}${personaBlock}${memoryBlock}`
+${ctx.headings.length ? `已有大纲：${ctx.headings.slice(0, 12).join(' / ')}` : ''}${personaBlock}${styleBlock}${memoryBlock}`
   const before = ctx.before.slice(-Math.round(budget * 0.55))
   const after = ctx.after.slice(0, Math.round(budget * 0.15))
   const related = (ctx.related ?? [])

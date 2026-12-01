@@ -1,4 +1,4 @@
-import { Fragment, forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Compartment, EditorState, StateEffect, StateField, Transaction } from '@codemirror/state'
 import { EditorView, keymap, drawSelection, placeholder, Decoration, ViewPlugin, WidgetType, type DecorationSet } from '@codemirror/view'
@@ -15,6 +15,7 @@ import { CardEditor, type CardDraft } from './CardEditor'
 import { addCard, loadLearning, staleCards } from '../lib/learning'
 import { addReadingSeconds, getReading, saveReading } from '../lib/reading'
 import { loadMemories } from '../lib/memories'
+import { loadStyleProfile, recordStyleOutcome, styleHint } from '../lib/styleProfile'
 import { vault, useVault } from '../store'
 import { isTauri, platform } from '../lib/platform'
 import { Momo } from './Momo'
@@ -35,7 +36,12 @@ import { coverBudget, recordCover } from '../lib/coverUsage'
 import { extractHeadings, parseFrontMatter, formatTime } from '../lib/md'
 import { blockInsert, clampPos, locateBlockRange, protectImagesForPolish, restoreImagesAfterPolish, splitBodyForPolish } from '../lib/aiPolish'
 import type { AISuggestion, Document, Mood, SourceRef } from '../types'
-import { FIGURE_LABEL, FIGURE_PLAN_PROMPT, FIGURE_PROMPT, figureExportSvg, figureMarkdown, parseFigurePlan, parseFigureResponse, renderFigureSvg, svgToPngBlob, validateFigure, withFigureRetry, type FigureIssue, type FigureSpec } from '../lib/figures'
+import { FIGURE_LABEL, FIGURE_PLAN_PROMPT, FIGURE_PROMPT, figureExportSvg, figureMarkdown, parseFigurePlan, parseFigureResponse, svgToPngBlob, validateFigure, withFigureRetry, type FigureIssue, type FigureSpec } from '../lib/figures'
+import { FigurePreviewModal, type FigureDraft } from './FigurePreviewModal'
+import { CoverPreviewModal, type CoverDraft } from './CoverPreviewModal'
+import { AiSuggestionSheet } from './AiSuggestionSheet'
+import { AI_MENU, AiMenuPopover } from './AiMenuPopover'
+import { FigurePlanModal, type FigurePlanDraft } from './FigurePlanModal'
 import { Checkbox } from './ui/Checkbox'
 import { downloadBlob } from '../lib/download'
 
@@ -218,25 +224,6 @@ const VARIANT_STYLES = [
   { label: '更书面', hint: '这一版更书面：用书面语，逻辑连接更清楚，句子更规整，但不要模板腔和排比' },
 ]
 
-const AI_MENU: { icon: IconName; label: string; mode: string; instruction?: string; group: string }[] = [
-  { icon: 'edit', label: '接着写（⌘J）', mode: 'continue', group: '写作' },
-  { icon: 'wand', label: '润色选区', mode: 'rewrite', group: '写作' },
-  { icon: 'refresh', label: '重写选区（保原意·去 AI 味）', mode: 'rewrite-human', group: '写作' },
-  { icon: 'scissors', label: '精简选区', mode: 'rewrite', instruction: '压缩到原文的一半长度，保留全部关键信息', group: '写作' },
-  { icon: 'compass', label: '解释选段', mode: 'custom', instruction: '用简洁的中文解释选中的文字，指出可能的歧义或问题。', group: '写作' },
-  { icon: 'listCheck', label: '提取待办', mode: 'custom', instruction: '从选中的内容里提取行动项，输出 Markdown 任务列表（- [ ] ）。', group: '写作' },
-  { icon: 'pin', label: '总结本文', mode: 'summarize', group: '整篇' },
-  { icon: 'globe', label: '翻译', mode: 'translate', group: '整篇' },
-  { icon: 'sparkles', label: '全文润色排版', mode: 'polish-doc', group: '整篇' },
-  { icon: 'refresh', label: '全文重写（保原意·更易读）', mode: 'rewrite-human-doc', group: '整篇' },
-  { icon: 'sparkles', label: '生成小标题', mode: 'polish-headings', group: '整篇' },
-  { icon: 'compass', label: '生成图解', mode: 'figure', group: '图解与配图' },
-  { icon: 'book', label: '整篇配图', mode: 'figure-plan', group: '图解与配图' },
-  { icon: 'image', label: '生成封面图', mode: 'cover', group: '图解与配图' },
-  { icon: 'history', label: '撤销上次 AI 写入', mode: 'undo-ai', group: '记录' },
-  { icon: 'history', label: 'AI 操作日志', mode: 'ai-log', group: '记录' },
-]
-
 type SlashItem = {
   icon: IconName
   label: string
@@ -361,9 +348,9 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   const [blockEdit, setBlockEdit] = useState<BlockEditState | null>(null)
   const [cardDraft, setCardDraft] = useState<CardDraft | null>(null)
   const [imagePreview, setImagePreview] = useState<string | null>(null)
-  const [figureDraft, setFigureDraft] = useState<{ spec?: FigureSpec; loading?: boolean; error?: string; range: { from: number; to: number }; issues?: FigureIssue[] } | null>(null)
-  const [figurePlan, setFigurePlan] = useState<{ loading?: boolean; error?: string; items?: { section: string; body: string; spec: FigureSpec; selected: boolean; busy?: boolean; issues?: FigureIssue[] }[] } | null>(null)
-  const [cover, setCover] = useState<{ loading?: boolean; error?: string; dataUrl?: string; url?: string; blob?: Blob } | null>(null)
+  const [figureDraft, setFigureDraft] = useState<FigureDraft | null>(null)
+  const [figurePlan, setFigurePlan] = useState<FigurePlanDraft | null>(null)
+  const [cover, setCover] = useState<CoverDraft | null>(null)
   const [coverEditPrompt, setCoverEditPrompt] = useState('')
   const [pixelIssues, setPixelIssues] = useState<FigureIssue[]>([])
   const figureAbort = useRef<AbortController | null>(null)
@@ -1091,6 +1078,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
         after,
         related: related.map((r) => ({ title: r.title, excerpt: r.excerpt })),
         memories: loadMemories().map((m) => m.text),
+        styleHint: styleHint(loadStyleProfile()),
         persona: settings.persona,
         budget,
       },
@@ -1141,9 +1129,15 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       }, controller.signal, { cache: !opts.fresh })
       if (!controller.signal.aborted) {
         vault.recordUsage(inputChars, text.length)
+        // 收尾以 streamChat 的完整返回为准：增量预览是靠 rAF 刷进 s.text 的，
+        // 窗口被最小化/切到后台时 rAF 会被挂起，缓冲区里的正文就永远落不进状态，
+        // 结果是「流完了但建议卡是空的」。这里丢掉挂起的 rAF、直接用完整文本。
+        if (deltaRaf.current) cancelAnimationFrame(deltaRaf.current)
+        deltaRaf.current = 0
+        deltaBuf.current = ''
         setSuggestion((s) => {
           if (!s || s.id !== runId) return s
-          const { text: cleaned, reason } = splitRationale(s.text)
+          const { text: cleaned, reason } = splitRationale(text)
           const variants = [...(s.variants ?? []), { label: s.pendingLabel ?? '初稿', text: cleaned, reason }]
           return { ...s, text: cleaned, reason, streaming: false, variants, variantIdx: variants.length - 1, pendingLabel: undefined }
         })
@@ -1265,6 +1259,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           before: '',
           after: '',
           memories: loadMemories().map((m) => m.text),
+        styleHint: styleHint(loadStyleProfile()),
           persona: settings.persona,
           budget,
         })
@@ -1963,6 +1958,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   }, [aiMenu])
 
   const discardSuggestion = () => {
+    recordStyleOutcome(suggestion?.variants?.[suggestion.variantIdx ?? 0]?.label, false)
     abortRef.current?.abort()
     abortRef.current = null
     if (deltaRaf.current) cancelAnimationFrame(deltaRaf.current)
@@ -2033,6 +2029,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           ? 'AI 全文重写'
           : `AI ${MODE_LABEL[suggestion.mode] ?? '写入'}`
     recordAiEdit(doc.id, writeLabel, beforeAi, view.state.doc.toString())
+    // 记住「用户更喜欢哪种说法」，下次写 prompt 时用一句偏好带过去（只存本地）
+    recordStyleOutcome(suggestion.variants?.[suggestion.variantIdx ?? 0]?.label, true)
     setSuggestion(null)
     saveNow(view.state.doc.toString(), true)
     vault.pet('happy', '采纳啦！✦', 2000)
@@ -2195,73 +2193,26 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       </div>
 
       {aiMenu && (
-        <div
-          className="ai-menu"
-          role="menu"
-          ref={menuRef}
-          onKeyDown={(e) => {
-            if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
-            const items = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('button') ?? [])]
-            if (!items.length) return
-            e.preventDefault()
-            const at = items.indexOf(document.activeElement as HTMLButtonElement)
-            const next = e.key === 'ArrowDown' ? Math.min(items.length - 1, at + 1) : Math.max(0, at <= 0 ? items.length - 1 : at - 1)
-            items[next]?.focus()
+        <AiMenuPopover
+          items={AI_MENU}
+          customPrompt={customPrompt}
+          onCustomPromptChange={setCustomPrompt}
+          onPick={(item) => {
+            if (item.mode === 'figure') runFigure()
+            else if (item.mode === 'figure-plan') runDocumentPlan()
+            else if (item.mode === 'cover') runCover()
+            else if (item.mode === 'polish-doc') void runDocTransform('polish')
+            else if (item.mode === 'rewrite-human-doc') void runDocTransform('rewrite')
+            else if (item.mode === 'undo-ai') void undoAi()
+            else if (item.mode === 'ai-log') window.dispatchEvent(new Event('inkspire:ai-log'))
+            else void runAI(item.mode, item.instruction)
           }}
-        >
-          {AI_MENU.map((item, i) => (
-            <Fragment key={item.label}>
-              {AI_MENU[i - 1]?.group !== item.group && (
-                <div className="ai-menu-group" style={{ padding: '6px 10px 2px', fontSize: 11, fontWeight: 700, letterSpacing: '.04em', color: 'var(--ink-faint)' }}>
-                  {item.group}
-                </div>
-              )}
-              <button type="button" role="menuitem" onClick={() => (item.mode === 'figure' ? runFigure() : item.mode === 'figure-plan' ? runDocumentPlan() : item.mode === 'cover' ? runCover() : item.mode === 'polish-doc' ? void runDocTransform('polish') : item.mode === 'rewrite-human-doc' ? void runDocTransform('rewrite') : item.mode === 'undo-ai' ? void undoAi() : item.mode === 'ai-log' ? window.dispatchEvent(new Event('inkspire:ai-log')) : void runAI(item.mode, item.instruction))}>
-                <Icon name={item.icon} size={15} />
-                <span>{item.label}</span>
-              </button>
-            </Fragment>
-          ))}
-          <div className="sep" />
-          <div style={{ display: 'flex', gap: 6, padding: '4px 4px 2px' }}>
-            <input
-              value={customPrompt}
-              onChange={(e) => setCustomPrompt(e.target.value)}
-              placeholder="自定义指令…"
-              style={{ flex: 1, height: 30, border: '2px solid var(--line-soft)', borderRadius: 8, padding: '0 8px', fontSize: 12, background: 'var(--card)', outline: 'none' }}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && customPrompt.trim()) {
-                  void runAI('custom', customPrompt.trim())
-                  setCustomPrompt('')
-                }
-              }}
-            />
-            <button
-              onClick={() => {
-                if (customPrompt.trim()) {
-                  void runAI('custom', customPrompt.trim())
-                  setCustomPrompt('')
-                }
-              }}
-              style={{ fontWeight: 800, color: 'var(--brand)' }}
-            >
-              发送
-            </button>
-          </div>
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              setAiMenu(false)
-              window.dispatchEvent(new Event('inkspire:ai-actions'))
-            }}
-            style={{ justifyContent: 'space-between', color: 'var(--ink-soft)' }}
-            data-tip="打开 50 个预设动作（写故事、拆结构、做卡片…）"
-          >
-            <span>打开完整动作库（50）</span>
-            <Icon name="arrowRight" size={14} />
-          </button>
-        </div>
+          onOpenActions={() => {
+            setAiMenu(false)
+            window.dispatchEvent(new Event('inkspire:ai-actions'))
+          }}
+          menuRef={menuRef}
+        />
       )}
 
       {slash &&
@@ -2385,150 +2336,49 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       )}
 
       {suggestion && (
-        <div className="ai-sheet">
-          <div className="ai-sheet-head">
-            <Momo mood={suggestion.streaming ? 'thinking' : 'happy'} className="momo-mini" />
-            <span>墨墨 · {suggestion.title}</span>
-            {(suggestion.displayOriginal ?? suggestion.original) && <span style={{ fontWeight: 600, opacity: 0.7 }}>{suggestion.wholeDoc ? '（将替换全文）' : '（将替换选区）'}</span>}
-            {suggestion.original && !suggestion.streaming && (
-              <span className="ai-diff-stat">
-                <b>+{(hunkInfo?.preview ?? suggestion.text).length}</b> /{' '}
-                <em>-{(suggestion.displayOriginal ?? suggestion.original ?? '').length}</em> 字符
-              </span>
-            )}
-            <span className="grow" />
-            {suggestion.streaming && <span style={{ fontSize: 10.5, fontWeight: 600 }}>生成中…</span>}
-            <button onClick={() => { abortRef.current?.abort(); setSuggestion(null) }}>esc 关闭</button>
-          </div>
-          <div className="ai-body">
-            {!!suggestion.variants?.length && suggestion.variants.length > 1 && (
-              <div className="ai-variants" role="tablist" aria-label="候选版本">
-                {suggestion.variants.map((v, i) => (
-                  <button
-                    key={`${v.label}-${i}`}
-                    role="tab"
-                    aria-selected={suggestion.variantIdx === i}
-                    className={`ai-variant${suggestion.variantIdx === i ? ' on' : ''}`}
-                    onClick={() =>
-                      setSuggestion((s) =>
-                        s && s.variants?.[i] ? { ...s, text: s.variants[i].text, reason: s.variants[i].reason, variantIdx: i } : s,
-                      )
-                    }
-                  >
-                    {v.label}
-                  </button>
-                ))}
-              </div>
-            )}
-            {hunkInfo && (
-              <div className="ai-blocks" role="group" aria-label="按块采纳">
-                <span className="ai-blocks-label">改动块</span>
-                {hunkInfo.blocks.map((b) => {
-                  const keep = skippedBlocks.has(b.id)
-                  const head = (b.after.length ? b.after : b.before).join(' ／ ').slice(0, 60)
-                  return (
-                    <button
-                      key={b.id}
-                      className={`ai-block${keep ? ' off' : ''}`}
-                      aria-pressed={!keep}
-                      data-tip={`${keep ? '这一块保留原文：' : '这一块会写进去：'}${head || '（空行）'}`}
-                      onClick={() =>
-                        setSkippedBlocks((prev) => {
-                          const next = new Set(prev)
-                          if (next.has(b.id)) next.delete(b.id)
-                          else next.add(b.id)
-                          return next
-                        })
-                      }
-                    >
-                      {keep ? '第 ' + (b.id + 1) + ' 块 · 保留原文' : '第 ' + (b.id + 1) + ' 块'}
-                    </button>
-                  )
-                })}
-                {hunkInfo.accepted.size < hunkInfo.blocks.length && (
-                  <button className="ai-block-all" onClick={() => setSkippedBlocks(new Set())}>
-                    全用
-                  </button>
-                )}
-              </div>
-            )}
-            {suggestion.original && suggestion.streaming && <span className="orig">{suggestion.displayOriginal ?? suggestion.original}</span>}
-            {suggestion.original && !suggestion.streaming ? (
-              <DiffView
-                before={suggestion.displayOriginal ?? suggestion.original ?? ''}
-                after={hunkInfo?.preview ?? suggestion.text}
-                className="ai-diff"
-              />
-            ) : (
-              <span className={suggestion.streaming ? 'ai-cursor' : ''}>{suggestion.text || '…'}</span>
-            )}
-            {suggestion.reason && !suggestion.streaming && (
-              <div className="ai-reason">
-                <b>改动理由</b>
-                {suggestion.reason}
-              </div>
-            )}
-            {suggestion.error && <div style={{ color: 'var(--coral-strong)', marginTop: 6 }}>{suggestion.error}</div>}
-            {!!suggestion.sources?.length && (
-              <div className="ai-sources">
-                <span className="ai-sources-label">来源</span>
-                {suggestion.sources.map((src, i) => (
-                  <button
-                    key={`${src.docId}-${i}`}
-                    className="ai-source"
-                    data-tip={src.excerpt}
-                    onClick={() => {
-                      onOpenSource(src.docId, src.line)
-                      setSuggestion(null)
-                    }}
-                  >
-                    {src.title} · L{src.line + 1}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-          <div className="ai-actions">
-            <button
-              className="tbtn primary"
-              disabled={suggestion.streaming || !(hunkInfo?.preview ?? suggestion.text).trim() || !!suggestion.error || (!!hunkInfo && hunkInfo.accepted.size === 0)}
-              data-tip={hunkInfo && hunkInfo.accepted.size === 0 ? '所有改动块都选了保留原文，没有可写入的内容' : undefined}
-              onClick={() => void acceptSuggestion()}
-            >
-              <Icon name="check" size={15} /> 采纳
-            </button>
-            <button className="tbtn" onClick={discardSuggestion}>丢弃</button>
-            {suggestion.original &&
-              !suggestion.streaming &&
-              (lastRunRef.current?.mode === 'rewrite' || lastRunRef.current?.mode === 'rewrite-human') && (
-              <button
-                className="tbtn"
-                data-tip="同一处再生成一版，风格不同，可对比着挑"
-                onClick={() => {
-                  const last = lastRunRef.current
-                  if (!last) return
-                  const style = VARIANT_STYLES[(suggestion.variants?.length ?? 1) % VARIANT_STYLES.length]
-                  const extra = last.instruction ? `${last.instruction}；${style.hint}` : style.hint
-                  void runAI(last.mode, extra, { fresh: true, variantLabel: style.label })
-                }}
-              >
-                换个说法
-              </button>
-            )}
-            <button
-              className="tbtn ghost"
-              onClick={() => {
-                const last = lastRunRef.current
-                if (!last) return
-                setSuggestion(null)
-                void runAI(last.mode, last.instruction, { fresh: true })
-              }}
-            >
-              重试
-            </button>
-            <span className="hint">建议态不会自动写入，你点头它才落笔</span>
-          </div>
-        </div>
+        <AiSuggestionSheet
+          suggestion={suggestion}
+          hunkInfo={hunkInfo}
+          skippedBlocks={skippedBlocks}
+          canVariant={lastRunRef.current?.mode === 'rewrite' || lastRunRef.current?.mode === 'rewrite-human'}
+          onClose={() => {
+            abortRef.current?.abort()
+            setSuggestion(null)
+          }}
+          onSelectVariant={(i) =>
+            setSuggestion((s) =>
+              s && s.variants?.[i] ? { ...s, text: s.variants[i].text, reason: s.variants[i].reason, variantIdx: i } : s,
+            )
+          }
+          onToggleBlock={(id) =>
+            setSkippedBlocks((prev) => {
+              const next = new Set(prev)
+              if (next.has(id)) next.delete(id)
+              else next.add(id)
+              return next
+            })
+          }
+          onUseAllBlocks={() => setSkippedBlocks(new Set())}
+          onAccept={() => void acceptSuggestion()}
+          onDiscard={discardSuggestion}
+          onAnotherWay={() => {
+            const last = lastRunRef.current
+            if (!last) return
+            const style = VARIANT_STYLES[(suggestion.variants?.length ?? 1) % VARIANT_STYLES.length]
+            const extra = last.instruction ? `${last.instruction}；${style.hint}` : style.hint
+            void runAI(last.mode, extra, { fresh: true, variantLabel: style.label })
+          }}
+          onRetry={() => {
+            const last = lastRunRef.current
+            if (!last) return
+            setSuggestion(null)
+            void runAI(last.mode, last.instruction, { fresh: true })
+          }}
+          onOpenSource={(docId, line) => {
+            onOpenSource(docId, line)
+            setSuggestion(null)
+          }}
+        />
       )}
 
       {imagePreview &&
@@ -2542,206 +2392,59 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           document.body,
         )}
 
-      {cover &&
-        createPortal(
-          <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && closeCover()}>
-            <div className="modal cover-modal" role="dialog" aria-modal="true" aria-label="AI 封面预览">
-              <div className="modal-head">
-                <Momo mood={cover.loading ? 'thinking' : cover.error ? 'surprised' : 'happy'} className="momo-mini" />
-                <h3>AI 封面 · {doc.title}</h3>
-                <button className="close" onClick={() => closeCover()} aria-label="关闭封面预览">
-                  <Icon name="close" size={16} />
-                </button>
-              </div>
-              <div className="modal-body cover-preview-body">
-                {cover.loading && <div className="figure-loading"><Momo mood="thinking" className="big" /><p>正在画封面，通常需要十几秒…</p></div>}
-                {cover.error && <div className="figure-error"><b>封面没有生成</b><p>{cover.error}</p></div>}
-                {(cover.dataUrl || cover.url) && <img src={cover.dataUrl || cover.url} alt={`${doc.title} 封面`} />}
-              </div>
-              <div className="cover-edit-bar">
-                <input
-                  value={coverEditPrompt}
-                  onChange={(e) => setCoverEditPrompt(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !cover.loading) void runCoverEdit()
-                  }}
-                  placeholder={settings.ai.provider === 'alibaba' ? '修改要求：把背景改成夜色，保留纸张质感…' : '参考图编辑只支持阿里云百炼'}
-                  aria-label="封面修改要求"
-                  disabled={settings.ai.provider !== 'alibaba' || !!cover.loading || (!cover.dataUrl && !cover.url)}
-                />
-                <button
-                  className="tbtn"
-                  onClick={() => void runCoverEdit()}
-                  disabled={settings.ai.provider !== 'alibaba' || !!cover.loading || !coverEditPrompt.trim() || (!cover.dataUrl && !cover.url)}
-                  data-tip="只支持阿里云百炼；会再消耗 1 张封面额度"
-                >
-                  <Icon name="wand" size={15} /> 按这张修改
-                </button>
-              </div>
-              <div className="modal-foot">
-                <span>封面会保存到 `assets/covers/`，并在 H1 后插入图片引用 · 今日该文档还可生成 {coverBudget(doc.id).remaining} 张</span>
-                <div className="right">
-                  <button className="tbtn" onClick={() => closeCover()}>取消</button>
-                  <button className="tbtn" onClick={() => void runCover()} disabled={!!cover.loading}>重新生成</button>
-                  <button className="tbtn" onClick={() => void downloadCover()} disabled={!cover.dataUrl && !cover.url}>
-                    <Icon name="download" size={15} /> 下载 PNG
-                  </button>
-                  <button className="tbtn primary" onClick={() => void insertCover()} disabled={!cover.dataUrl && !cover.url}>
-                    <Icon name="check" size={15} /> 保存并插入
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>,
-          document.body,
-        )}
+      <CoverPreviewModal
+        draft={cover}
+        title={doc.title}
+        editPrompt={coverEditPrompt}
+        onEditPromptChange={setCoverEditPrompt}
+        canEdit={settings.ai.provider === 'alibaba'}
+        editPlaceholder={
+          settings.ai.provider === 'alibaba' ? '修改要求：把背景改成夜色，保留纸张质感…' : '参考图编辑只支持阿里云百炼'
+        }
+        remaining={coverBudget(doc.id).remaining}
+        onClose={closeCover}
+        onRegenerate={() => void runCover()}
+        onEdit={() => void runCoverEdit()}
+        onDownload={() => void downloadCover()}
+        onInsert={() => void insertCover()}
+      />
 
-      {figurePlan &&
-        createPortal(
-          <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && closeFigurePlan()}>
-            <div className="modal figure-plan-modal" role="dialog" aria-modal="true" aria-label="整篇配图提纲">
-              <div className="modal-head">
-                <Momo mood={figurePlan.loading ? 'thinking' : figurePlan.error ? 'surprised' : 'happy'} className="momo-mini" />
-                <h3>整篇配图 · 视觉提纲</h3>
-                <button className="close" onClick={() => closeFigurePlan()} aria-label="关闭配图提纲">
-                  <Icon name="close" size={16} />
-                </button>
-              </div>
-              <div className="modal-body">
-                {figurePlan.loading && <div className="figure-loading"><Momo mood="thinking" className="big" /><p>正在按章节整理视觉提纲…</p></div>}
-                {figurePlan.error && <div className="figure-error"><b>没有拿到可用提纲</b><p>{figurePlan.error}</p></div>}
-                {!!figurePlan.items?.length && (
-                  <div className="figure-plan-list">
-                    {figurePlan.items.map((item, i) => {
-                      const hasError = (item.issues ?? []).some((x) => x.level === 'error')
-                      return (
-                        <div key={`${item.section}-${i}`} className={`figure-plan-item${item.selected ? ' on' : ''}${hasError ? ' invalid' : ''}`}>
-                          <Checkbox
-                            checked={item.selected && !hasError}
-                            ariaLabel={`为 ${item.section} 配图`}
-                            onChange={(checked) =>
-                              setFigurePlan((plan) =>
-                                plan
-                                  ? {
-                                      ...plan,
-                                      items: plan.items?.map((x, j) => (j === i ? { ...x, selected: checked } : x)),
-                                    }
-                                  : plan,
-                              )
-                            }
-                          />
-                          <div className="figure-plan-main">
-                            <div className="figure-plan-title">
-                              <span>{item.section}</span>
-                              <em>{FIGURE_LABEL[item.spec.kind]}</em>
-                              <button
-                                type="button"
-                                className="figure-plan-retry"
-                                disabled={item.busy}
-                                onClick={() => void retryPlanItem(i)}
-                              >
-                                {item.busy ? '生成中…' : '重生成'}
-                              </button>
-                            </div>
-                            <b>{item.spec.title}</b>
-                            {item.spec.focus && <p>{item.spec.focus}</p>}
-                            {hasError ? (
-                              <div className="figure-plan-issues">
-                                {(item.issues ?? []).filter((x) => x.level === 'error').map((x, k) => <span key={k}>{x.message}</span>)}
-                              </div>
-                            ) : (item.issues ?? []).length > 0 ? (
-                              <div className="figure-plan-issues warn">{(item.issues ?? [])[0].message}</div>
-                            ) : null}
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
-                )}
-              </div>
-              <div className="modal-foot">
-                <span>先选图，再插入；有“必须修”的图不会写入</span>
-                <div className="right">
-                  <button className="tbtn" onClick={() => closeFigurePlan()}>取消</button>
-                  <button className="tbtn" disabled={!!figurePlan.loading} onClick={() => void runDocumentPlan(true)}>重新生成全部</button>
-                  <button className="tbtn primary" disabled={!figurePlan.items?.some((i) => i.selected) || !!figurePlan.loading} onClick={() => insertFigurePlan()}>
-                    <Icon name="check" size={15} /> 插入选中的图解
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>,
-          document.body,
-        )}
-
-      {figureDraft &&
-        createPortal(
-          <div className="modal-mask" onMouseDown={(e) => e.target === e.currentTarget && closeFigure()}>
-            <div className="modal figure-preview-modal" role="dialog" aria-modal="true" aria-label="AI 图解预览">
-              <div className="modal-head">
-                <Momo mood={figureDraft.loading ? 'thinking' : figureDraft.error ? 'surprised' : 'happy'} className="momo-mini" />
-                <h3>AI 图解 · {figureDraft.spec ? FIGURE_LABEL[figureDraft.spec.kind] : '生成中'}</h3>
-                <button className="close" onClick={() => closeFigure()} aria-label="关闭图解预览">
-                  <Icon name="close" size={16} />
-                </button>
-              </div>
-              <div className="modal-body figure-preview-body">
-                {figureDraft.loading && <div className="figure-loading"><Momo mood="thinking" className="big" /><p>正在把这段内容整理成图…</p></div>}
-                {figureDraft.error && (
-                  <div className="figure-error">
-                    <b>这次没有生成合格的图</b>
-                    <p>{figureDraft.error}</p>
-                  </div>
-                )}
-                {figureDraft.spec && (
-                  <div className="cm-md-figure figure-preview-figure">
-                    <div className="cm-md-figure-body" dangerouslySetInnerHTML={{ __html: renderFigureSvg(figureDraft.spec) }} />
-                  </div>
-                )}
-                {!!previewIssues.length && (
-                  <div className="figure-issues">
-                    <b>质量检查</b>
-                    {previewIssues.map((issue, i) => (
-                      <div key={i} className={issue.level}>
-                        <span>{issue.level === 'error' ? '必须修' : '建议改'}</span>
-                        {issue.message}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <div className="modal-foot">
-                <span>图规格会以 ```figure 代码块写入，随时可在源码模式修改</span>
-                <div className="right">
-                  <button className="tbtn" onClick={() => closeFigure()}>取消</button>
-                  <button className="tbtn" onClick={() => void exportFigurePng()} disabled={!figureDraft.spec || !!figureDraft.loading}>
-                    <Icon name="download" size={15} /> 导出 PNG
-                  </button>
-                  <button className="tbtn" onClick={() => void runFigure()} disabled={figureDraft.loading}>重新生成</button>
-                  <button
-                    className="tbtn primary"
-                    disabled={!figureDraft.spec || !!figureDraft.loading || !!figureDraft.error || previewIssues.some((i) => i.level === 'error')}
-                    onClick={() => {
-                      const view = viewRef.current
-                      if (!view || !figureDraft.spec) return
-                      const md = figureMarkdown(figureDraft.spec)
-                      const at = Math.min(figureDraft.range.from, view.state.doc.length)
-                      const beforeAi = view.state.doc.toString()
-                      view.dispatch({ changes: { from: at, insert: md }, selection: { anchor: at + md.length } })
-                      recordAiEdit(doc.id, 'AI 插入图解', beforeAi, view.state.doc.toString())
-                      setFigureDraft(null)
-                      saveNow(view.state.doc.toString(), true)
-                      vault.flash('已插入图解，可在源码模式继续改 JSON', 'success')
-                    }}
-                  >
-                    <Icon name="check" size={15} /> 插入图解
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>,
-          document.body,
-        )}
+      <FigurePlanModal
+        plan={figurePlan}
+        onClose={closeFigurePlan}
+        onRegenerateAll={() => void runDocumentPlan(true)}
+        onInsert={() => insertFigurePlan()}
+        onRetryItem={(i) => void retryPlanItem(i)}
+        onToggleItem={(i, checked) =>
+          setFigurePlan((plan) =>
+            plan
+              ? {
+                  ...plan,
+                  items: plan.items?.map((x, j) => (j === i ? { ...x, selected: checked } : x)),
+                }
+              : plan,
+          )
+        }
+      />
+      <FigurePreviewModal
+        draft={figureDraft}
+        issues={previewIssues}
+        onClose={closeFigure}
+        onRegenerate={() => void runFigure()}
+        onExportPng={() => void exportFigurePng()}
+        onInsert={() => {
+          const view = viewRef.current
+          if (!view || !figureDraft?.spec) return
+          const md = figureMarkdown(figureDraft.spec)
+          const at = Math.min(figureDraft.range.from, view.state.doc.length)
+          const beforeAi = view.state.doc.toString()
+          view.dispatch({ changes: { from: at, insert: md }, selection: { anchor: at + md.length } })
+          recordAiEdit(doc.id, 'AI 插入图解', beforeAi, view.state.doc.toString())
+          setFigureDraft(null)
+          saveNow(view.state.doc.toString(), true)
+          vault.flash('已插入图解，可在源码模式继续改 JSON', 'success')
+        }}
+      />
 
       <div className="statusbar">
         <span>{dirty ? '未保存…' : `已保存 · ${formatTime(savedAt)}`}</span>

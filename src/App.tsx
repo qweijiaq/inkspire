@@ -28,7 +28,8 @@ export default function App() {
   const state = useVault()
   const tip = useGlobalTooltip()
   const editorRef = useRef<EditorHandle>(null)
-  const [sidebarOpen, setSidebarOpen] = useState(true)
+  // 窗口很窄时默认收起侧栏：一进来先把正文给足，需要列表再点顶栏按钮拉开
+const [sidebarOpen, setSidebarOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 900))
   // 窄窗口里大纲是右侧浮层，默认展开会盖住正文；只在宽屏默认打开
   const [outlineOpen, setOutlineOpen] = useState(() => (typeof window === 'undefined' ? true : window.innerWidth > 1120))
   const [mobileOpen, setMobileOpen] = useState(false)

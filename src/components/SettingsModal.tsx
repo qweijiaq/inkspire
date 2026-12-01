@@ -12,6 +12,7 @@ import { isTauri, platform } from '../lib/platform'
 import type { TrashEntry } from '../lib/platform'
 import type { AppSettings, AISettings, ProviderId, QiniuSettings } from '../types'
 import { addMemory, removeMemory, useMemories } from '../lib/memories'
+import { clearStyleProfile, describeStyleProfile, loadStyleProfile, styleHint } from '../lib/styleProfile'
 import { useDialogA11y } from './ui/useDialogA11y'
 import { Icon } from './ui/Icon'
 
@@ -33,6 +34,8 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
   const [modelsBusy, setModelsBusy] = useState(false)
   const [vaultPath, setVaultPath] = useState(s.vaultPath || state.vaultRoot || '')
   const [memoryText, setMemoryText] = useState('')
+  // 本地风格档案：从采纳/丢弃里学到的偏好，只显示摘要和结论，不给用户看统计表
+  const [styleStats, setStyleStats] = useState(() => loadStyleProfile())
   const [section, setSection] = useState(state.settingsSection || 'appearance')
   const [trash, setTrash] = useState<TrashEntry[] | null>(null)
   const [trashBusy, setTrashBusy] = useState(false)
@@ -577,6 +580,28 @@ export function SettingsModal({ onClose }: { onClose: () => void }) {
                 添加
               </button>
             </div>
+          </div>
+
+          <div className="settings-group">
+            <h4>本地风格档案</h4>
+            <div className="settings-note" style={{ marginBottom: 8 }}>
+              Inkspire 会记住你更常采纳哪种说法、更常丢掉哪种说法，下次改写时用一句话把偏好带给 AI。
+              只存在这台电脑上，不上传，也不写进正文。
+            </div>
+            <div className="settings-note" style={{ marginBottom: 8 }}>
+              {describeStyleProfile(styleStats) || '还没有记录。用「重写」或「换个说法」采纳/丢弃几次就有了。'}
+            </div>
+            {styleHint(styleStats) && (
+              <div className="hint" style={{ marginBottom: 8 }}>{styleHint(styleStats)}</div>
+            )}
+            <button
+              className="tbtn"
+              type="button"
+              disabled={!describeStyleProfile(styleStats)}
+              onClick={() => { clearStyleProfile(); setStyleStats(loadStyleProfile()); vault.flash('已清空本地风格档案', 'success') }}
+            >
+              忘掉我的偏好
+            </button>
           </div>
 
           <div className={`settings-group${section === 'qiniu' ? ' on' : ''}`} data-section="qiniu">
