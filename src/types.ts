@@ -252,4 +252,11 @@ export interface AISuggestion {
   error?: string
   range?: { from: number; to: number }
   sources?: SourceRef[]
+  /** 模型给出的一句话「改动理由」，单独展示，不写进正文 */
+  reason?: string
+  /** 同一处改写的多个候选版本，切换查看、分别采纳 */
+  variants?: { label: string; text: string; reason?: string }[]
+  variantIdx?: number
+  /** 正在生成的那一版叫什么（初稿 / 更简洁 …），完成后变成 variants 里的一项 */
+  pendingLabel?: string
 }

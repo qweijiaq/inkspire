@@ -70,6 +70,64 @@ export function diffLines(before: string, after: string): DiffRow[] {
   return [...head, ...middle, ...tail]
 }
 
+export interface ChangeBlock {
+  /** 从 0 开始的变化块序号 */
+  id: number
+  /** 这一块在原文里的行 */
+  before: string[]
+  /** 这一块在新版本里的行 */
+  after: string[]
+}
+
+/** 把 diff 里连续的变化行聚成块：整段改写通常只有几块，用户按块决定要不要 */
+export function diffChangeBlocks(before: string, after: string): ChangeBlock[] {
+  const rows = diffLines(before, after)
+  const blocks: ChangeBlock[] = []
+  let cur: ChangeBlock | null = null
+  for (const row of rows) {
+    if (row.type === 'same') {
+      cur = null
+      continue
+    }
+    if (!cur) {
+      cur = { id: blocks.length, before: [], after: [] }
+      blocks.push(cur)
+    }
+    if (row.type === 'del') cur.before.push(row.text)
+    else cur.after.push(row.text)
+  }
+  return blocks
+}
+
+/**
+ * 只采用被勾选的改动块，其余保留原文，返回合并后的完整文本。
+ * accepted 里放块的 id；没勾任何一块就原样返回原文。
+ */
+export function mergeChangeBlocks(before: string, after: string, accepted: Set<number>): string {
+  const rows = diffLines(before, after)
+  const out: string[] = []
+  let del: string[] = []
+  let add: string[] = []
+  let blockId = -1
+  const flush = () => {
+    if (!del.length && !add.length) return
+    blockId++
+    if (accepted.has(blockId)) out.push(...add)
+    else out.push(...del)
+    del = []
+    add = []
+  }
+  for (const row of rows) {
+    if (row.type === 'same') {
+      flush()
+      out.push(row.text)
+    } else if (row.type === 'del') del.push(row.text)
+    else add.push(row.text)
+  }
+  flush()
+  return out.join('\n')
+}
+
 export function diffStats(rows: DiffRow[]): DiffStats {
   let added = 0
   let removed = 0

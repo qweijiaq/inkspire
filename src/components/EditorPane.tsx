@@ -18,7 +18,7 @@ import { loadMemories } from '../lib/memories'
 import { vault, useVault } from '../store'
 import { isTauri, platform } from '../lib/platform'
 import { Momo } from './Momo'
-import { EMPTY_RESPONSE_MESSAGE, buildMessages, isEmptyResponseError, streamChat } from '../lib/ai'
+import { EMPTY_RESPONSE_MESSAGE, buildMessages, isEmptyResponseError, splitRationale, streamChat, stripRationale } from '../lib/ai'
 import { useOutsideClose } from './ui/popover'
 import { Icon, type IconName } from './ui/Icon'
 import { apiKeyFor, needsApiKey } from '../lib/providers'
@@ -29,6 +29,7 @@ import { checkRenderedFigure } from '../lib/figures/domCheck'
 import { findAiEdit, latestAiEdit, recordAiEdit, removeAiEdit, removeAiEditsFrom, type AiEdit } from '../lib/aiEdits'
 import { confirmDialog } from '../lib/dialog'
 import { DiffView } from './ui/DiffView'
+import { diffChangeBlocks, mergeChangeBlocks } from '../lib/textDiff'
 import { clearFigurePlan, loadFigurePlan, saveFigurePlan } from '../lib/figurePlanStore'
 import { coverBudget, recordCover } from '../lib/coverUsage'
 import { extractHeadings, parseFrontMatter, formatTime } from '../lib/md'
@@ -208,6 +209,15 @@ const MODE_LABEL: Record<string, string> = {
   'polish-headings': '小标题',
 }
 
+type RunAIOpts = { fresh?: boolean; variantLabel?: string }
+
+/** 同一处改写的换风格指令：点「换个说法」按顺序轮换，每版都重新生成 */
+const VARIANT_STYLES = [
+  { label: '更简洁', hint: '这一版更简洁：删掉能删的修饰和重复，句子更短，信息点一个不少' },
+  { label: '更口语', hint: '这一版更口语：像面对面把这件事讲给朋友听，允许自然的口气词，但不要俚语和网络流行语' },
+  { label: '更书面', hint: '这一版更书面：用书面语，逻辑连接更清楚，句子更规整，但不要模板腔和排比' },
+]
+
 const AI_MENU: { icon: IconName; label: string; mode: string; instruction?: string; group: string }[] = [
   { icon: 'edit', label: '接着写（⌘J）', mode: 'continue', group: '写作' },
   { icon: 'wand', label: '润色选区', mode: 'rewrite', group: '写作' },
@@ -342,6 +352,11 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
   const slashRef = useRef<HTMLDivElement | null>(null)
   const [customPrompt, setCustomPrompt] = useState('')
   const [suggestion, setSuggestion] = useState<AISuggestion | null>(null)
+  // 逐块采纳：记的是「哪几块不要」，默认全要；换建议 / 换版本就清空
+  const [skippedBlocks, setSkippedBlocks] = useState<Set<number>>(new Set())
+  useEffect(() => {
+    setSkippedBlocks(new Set())
+  }, [suggestion?.id, suggestion?.variantIdx])
   const [selBar, setSelBar] = useState<{ x: number; y: number; text: string } | null>(null)
   const [blockEdit, setBlockEdit] = useState<BlockEditState | null>(null)
   const [cardDraft, setCardDraft] = useState<CardDraft | null>(null)
@@ -1014,8 +1029,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     restoreAiEdit: (id) => restoreAiRef.current(id),
   }))
 
-  const runAIRef = useRef<(mode: string, instruction?: string, opts?: { fresh?: boolean }) => Promise<void>>(async () => {})
-  const runAI = async (mode: string, instruction?: string, opts: { fresh?: boolean } = {}) => {
+  const runAIRef = useRef<(mode: string, instruction?: string, opts?: RunAIOpts) => Promise<void>>(async () => {})
+  const runAI = async (mode: string, instruction?: string, opts: RunAIOpts = {}) => {
     setAiMenu(false)
     lastRunRef.current = { mode, instruction }
     const view = viewRef.current
@@ -1090,15 +1105,25 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     vault.setAiBusy(true)
     vault.pet('thinking', '让我想想…', 0)
     const runId = String(Date.now())
-    setSuggestion({
-      id: runId,
-      mode: mode as AISuggestion['mode'],
-      title: MODE_LABEL[mode] ?? '建议',
-      text: '',
-      original: mode === 'rewrite' || mode === 'rewrite-human' || mode === 'translate' ? selection : undefined,
-      streaming: true,
-      range: { from: sel.from, to: sel.to },
-      sources,
+    setSuggestion((prev) => {
+      // 「换个说法」是在同一处改写上叠加候选，不是新任务：沿用已有的版本列表
+      const keep =
+        opts.variantLabel && prev && prev.mode === (mode as AISuggestion['mode']) && prev.variants?.length
+          ? prev.variants
+          : undefined
+      return {
+        id: runId,
+        mode: mode as AISuggestion['mode'],
+        title: MODE_LABEL[mode] ?? '建议',
+        text: '',
+        original: mode === 'rewrite' || mode === 'rewrite-human' || mode === 'translate' ? selection : undefined,
+        streaming: true,
+        range: { from: sel.from, to: sel.to },
+        sources,
+        variants: keep,
+        variantIdx: keep ? keep.length : 0,
+        pendingLabel: opts.variantLabel,
+      }
     })
     try {
       const inputChars = JSON.stringify(messages).length
@@ -1116,7 +1141,12 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
       }, controller.signal, { cache: !opts.fresh })
       if (!controller.signal.aborted) {
         vault.recordUsage(inputChars, text.length)
-        setSuggestion((s) => (s && s.id === runId ? { ...s, streaming: false } : s))
+        setSuggestion((s) => {
+          if (!s || s.id !== runId) return s
+          const { text: cleaned, reason } = splitRationale(s.text)
+          const variants = [...(s.variants ?? []), { label: s.pendingLabel ?? '初稿', text: cleaned, reason }]
+          return { ...s, text: cleaned, reason, streaming: false, variants, variantIdx: variants.length - 1, pendingLabel: undefined }
+        })
         vault.pet('happy', '写好啦，看看合不合心意', 2400)
       }
       if (abortRef.current === controller) {
@@ -1253,8 +1283,10 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
           vault.pet('thinking', `已经处理 ${i + 1}/${chunks.length} 段…`, 0)
         }
       }
-      const missing = protectedBody.images.filter((image) => !acc.includes(image.token))
-      const restored = restoreImagesAfterPolish(acc, protectedBody.images) + (missing.length ? `\n\n${missing.map((image) => image.markdown).join('\n\n')}` : '')
+      // 每段末尾那行「改动理由：」只是给作者看的，不能进正文
+      const stripped = stripRationale(acc)
+      const missing = protectedBody.images.filter((image) => !stripped.text.includes(image.token))
+      const restored = restoreImagesAfterPolish(stripped.text, protectedBody.images) + (missing.length ? `\n\n${missing.map((image) => image.markdown).join('\n\n')}` : '')
       if (missing.length) {
         // 模型丢占位符时宁可把图片补在末尾，也不能让图片从正文里消失。
         vault.flash(`AI 输出丢了 ${missing.length} 张图片，已补到文末，请检查位置`, 'error')
@@ -1269,6 +1301,7 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
               ...s,
               text: restored,
               streaming: false,
+              reason: stripped.reason,
               error: tooShort ? 'AI 输出明显短于原文（可能被截断或压缩），已阻止采纳。请重试，或调大模型输出上限。' : undefined,
             }
           : s,
@@ -1921,10 +1954,20 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
     vault.setAiBusy(false)
   }
 
+  // 逐块采纳只用于「替换选区」这类能安全合并的建议；整篇替换和带图片占位的整篇改写不做块级合并
+  const hunkInfo = useMemo(() => {
+    if (!suggestion || suggestion.streaming || suggestion.wholeDoc || !suggestion.original) return null
+    const blocks = diffChangeBlocks(suggestion.original, suggestion.text)
+    if (blocks.length < 2) return null
+    const accepted = new Set(blocks.filter((b) => !skippedBlocks.has(b.id)).map((b) => b.id))
+    const preview = accepted.size === blocks.length ? suggestion.text : mergeChangeBlocks(suggestion.original, suggestion.text, accepted)
+    return { blocks, accepted, preview }
+  }, [suggestion, skippedBlocks])
+
   const acceptSuggestion = async () => {
     const view = viewRef.current
     if (!view || !suggestion) return
-    const text = suggestion.text.trim()
+    const text = (hunkInfo?.preview ?? suggestion.text).trim()
     if (!text) return
     const full = view.state.doc.toString()
     const beforeAi = full
@@ -2331,7 +2374,8 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
             {(suggestion.displayOriginal ?? suggestion.original) && <span style={{ fontWeight: 600, opacity: 0.7 }}>{suggestion.wholeDoc ? '（将替换全文）' : '（将替换选区）'}</span>}
             {suggestion.original && !suggestion.streaming && (
               <span className="ai-diff-stat">
-                <b>+{suggestion.text.length}</b> / <em>-{(suggestion.displayOriginal ?? suggestion.original ?? '').length}</em> 字符
+                <b>+{(hunkInfo?.preview ?? suggestion.text).length}</b> /{' '}
+                <em>-{(suggestion.displayOriginal ?? suggestion.original ?? '').length}</em> 字符
               </span>
             )}
             <span className="grow" />
@@ -2339,11 +2383,72 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
             <button onClick={() => { abortRef.current?.abort(); setSuggestion(null) }}>esc 关闭</button>
           </div>
           <div className="ai-body">
+            {!!suggestion.variants?.length && suggestion.variants.length > 1 && (
+              <div className="ai-variants" role="tablist" aria-label="候选版本">
+                {suggestion.variants.map((v, i) => (
+                  <button
+                    key={`${v.label}-${i}`}
+                    role="tab"
+                    aria-selected={suggestion.variantIdx === i}
+                    className={`ai-variant${suggestion.variantIdx === i ? ' on' : ''}`}
+                    onClick={() =>
+                      setSuggestion((s) =>
+                        s && s.variants?.[i] ? { ...s, text: s.variants[i].text, reason: s.variants[i].reason, variantIdx: i } : s,
+                      )
+                    }
+                  >
+                    {v.label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {hunkInfo && (
+              <div className="ai-blocks" role="group" aria-label="按块采纳">
+                <span className="ai-blocks-label">改动块</span>
+                {hunkInfo.blocks.map((b) => {
+                  const keep = skippedBlocks.has(b.id)
+                  const head = (b.after.length ? b.after : b.before).join(' ／ ').slice(0, 60)
+                  return (
+                    <button
+                      key={b.id}
+                      className={`ai-block${keep ? ' off' : ''}`}
+                      aria-pressed={!keep}
+                      data-tip={`${keep ? '这一块保留原文：' : '这一块会写进去：'}${head || '（空行）'}`}
+                      onClick={() =>
+                        setSkippedBlocks((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(b.id)) next.delete(b.id)
+                          else next.add(b.id)
+                          return next
+                        })
+                      }
+                    >
+                      {keep ? '第 ' + (b.id + 1) + ' 块 · 保留原文' : '第 ' + (b.id + 1) + ' 块'}
+                    </button>
+                  )
+                })}
+                {hunkInfo.accepted.size < hunkInfo.blocks.length && (
+                  <button className="ai-block-all" onClick={() => setSkippedBlocks(new Set())}>
+                    全用
+                  </button>
+                )}
+              </div>
+            )}
             {suggestion.original && suggestion.streaming && <span className="orig">{suggestion.displayOriginal ?? suggestion.original}</span>}
             {suggestion.original && !suggestion.streaming ? (
-              <DiffView before={suggestion.displayOriginal ?? suggestion.original ?? ''} after={suggestion.text} className="ai-diff" />
+              <DiffView
+                before={suggestion.displayOriginal ?? suggestion.original ?? ''}
+                after={hunkInfo?.preview ?? suggestion.text}
+                className="ai-diff"
+              />
             ) : (
               <span className={suggestion.streaming ? 'ai-cursor' : ''}>{suggestion.text || '…'}</span>
+            )}
+            {suggestion.reason && !suggestion.streaming && (
+              <div className="ai-reason">
+                <b>改动理由</b>
+                {suggestion.reason}
+              </div>
             )}
             {suggestion.error && <div style={{ color: 'var(--coral-strong)', marginTop: 6 }}>{suggestion.error}</div>}
             {!!suggestion.sources?.length && (
@@ -2366,10 +2471,32 @@ export const EditorPane = forwardRef<EditorHandle, Props>(function EditorPane(
             )}
           </div>
           <div className="ai-actions">
-            <button className="tbtn primary" disabled={suggestion.streaming || !suggestion.text.trim() || !!suggestion.error} onClick={() => void acceptSuggestion()}>
+            <button
+              className="tbtn primary"
+              disabled={suggestion.streaming || !(hunkInfo?.preview ?? suggestion.text).trim() || !!suggestion.error || (!!hunkInfo && hunkInfo.accepted.size === 0)}
+              data-tip={hunkInfo && hunkInfo.accepted.size === 0 ? '所有改动块都选了保留原文，没有可写入的内容' : undefined}
+              onClick={() => void acceptSuggestion()}
+            >
               <Icon name="check" size={15} /> 采纳
             </button>
             <button className="tbtn" onClick={discardSuggestion}>丢弃</button>
+            {suggestion.original &&
+              !suggestion.streaming &&
+              (lastRunRef.current?.mode === 'rewrite' || lastRunRef.current?.mode === 'rewrite-human') && (
+              <button
+                className="tbtn"
+                data-tip="同一处再生成一版，风格不同，可对比着挑"
+                onClick={() => {
+                  const last = lastRunRef.current
+                  if (!last) return
+                  const style = VARIANT_STYLES[(suggestion.variants?.length ?? 1) % VARIANT_STYLES.length]
+                  const extra = last.instruction ? `${last.instruction}；${style.hint}` : style.hint
+                  void runAI(last.mode, extra, { fresh: true, variantLabel: style.label })
+                }}
+              >
+                换个说法
+              </button>
+            )}
             <button
               className="tbtn ghost"
               onClick={() => {
